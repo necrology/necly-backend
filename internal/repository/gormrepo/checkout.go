@@ -519,13 +519,18 @@ func (s *Store) UserHasSentDeliveryForProduct(ctx context.Context, userID, produ
 // activeOrderStatusForSubscription (processing, shipped, delivered, completed).
 // This enforces the 1-account-1x rule across the entire order lifecycle,
 // not just after delivery is sent.
-func (s *Store) UserHasActiveOrderForProduct(ctx context.Context, userID, productID string) (bool, error) {
+// If idempotencyKey is non-empty, orders with that key are excluded from
+// the check (to allow idempotent retries of the same checkout).
+func (s *Store) UserHasActiveOrderForProduct(ctx context.Context, userID, productID, idempotencyKey string) (bool, error) {
 	var count int64
-	err := s.db.WithContext(ctx).Table("order_items oi").
+	query := s.db.WithContext(ctx).Table("order_items oi").
 		Joins("JOIN orders o ON o.id = oi.order_id").
 		Joins("JOIN product_prices pp ON pp.id = oi.product_price_id").
-		Where("o.user_id = ? AND pp.product_id = ? AND o.status IN ?", userID, productID, activeOrderStatusForSubscription).
-		Count(&count).Error
+		Where("o.user_id = ? AND pp.product_id = ? AND o.status IN ?", userID, productID, activeOrderStatusForSubscription)
+	if idempotencyKey != "" {
+		query = query.Where("o.idempotency_key != ?", idempotencyKey)
+	}
+	err := query.Count(&count).Error
 	if err != nil {
 		return false, fmt.Errorf("check user active order: %w", err)
 	}
