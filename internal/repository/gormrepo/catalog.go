@@ -486,13 +486,19 @@ func (s *Store) ListProductsWithStock(ctx context.Context, filter service.Produc
 		}
 	}
 
+	distinctCountMap, err := s.countDistinctAvailableAccounts(ctx, priceIDs, service.CatalogUserIDFromContext(ctx))
+	if err != nil {
+		return nil, 0, err
+	}
+
 	results := make([]domain.ProductWithStock, len(products))
 	for index, product := range products {
 		prices := make([]domain.ProductPriceWithStock, len(product.Prices))
 		for priceIndex, price := range product.Prices {
 			prices[priceIndex] = domain.ProductPriceWithStock{
-				ProductPrice:   price,
-				AvailableSlots: slotCountMap[price.ID],
+				ProductPrice:        price,
+				AvailableSlots:      slotCountMap[price.ID],
+				MaxDistinctAccounts: distinctCountMap[price.ID],
 			}
 		}
 		results[index] = domain.ProductWithStock{Product: product, Prices: prices}
@@ -571,13 +577,57 @@ func (s *Store) productWithStock(ctx context.Context, p domain.Product) (*domain
 		}
 	}
 
+	distinctCountMap, err := s.countDistinctAvailableAccounts(ctx, priceIDs, service.CatalogUserIDFromContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+
 	pricesWithStock := make([]domain.ProductPriceWithStock, len(p.Prices))
 	for index, price := range p.Prices {
 		pricesWithStock[index] = domain.ProductPriceWithStock{
-			ProductPrice:   price,
-			AvailableSlots: slotCountMap[price.ID],
+			ProductPrice:        price,
+			AvailableSlots:      slotCountMap[price.ID],
+			MaxDistinctAccounts: distinctCountMap[price.ID],
 		}
 	}
 
 	return &domain.ProductWithStock{Product: p, Prices: pricesWithStock}, nil
+}
+
+// countDistinctAvailableAccounts returns, for each price, how many distinct
+// inventory accounts currently have an available slot. When userID is present
+// (signed-in storefront), accounts already used by that customer for the same
+// product are excluded with the same rule as checkout. For anonymous callers
+// the value is deliberately NOT filtered per customer: the public catalog
+// cannot know who is browsing.
+func (s *Store) countDistinctAvailableAccounts(ctx context.Context, priceIDs []string, userID string) (map[string]int, error) {
+	counts := make(map[string]int, len(priceIDs))
+	if len(priceIDs) == 0 {
+		return counts, nil
+	}
+
+	type distinctCount struct {
+		ProductPriceID string
+		Count          int
+	}
+	query := s.db.WithContext(ctx).
+		Table("inventory_slots sl").
+		Select("sl.product_price_id, COUNT(DISTINCT sl.inventory_account_id) AS count").
+		Joins("JOIN inventory_accounts ia ON ia.id = sl.inventory_account_id").
+		Joins("JOIN product_prices pp ON pp.id = sl.product_price_id").
+		Where("sl.product_price_id IN ? AND sl.status = ?", priceIDs, "available").
+		Where("ia.status = ? AND (ia.expires_at IS NULL OR ia.expires_at > ?)", "active", time.Now().UTC()).
+		Group("sl.product_price_id")
+	if userID != "" {
+		query = query.Where(distinctAccountNotUsedByCustomerSQL("pp.product_id"), userID, userID)
+	}
+
+	var rows []distinctCount
+	if err := query.Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("count distinct available accounts: %w", err)
+	}
+	for _, row := range rows {
+		counts[row.ProductPriceID] = row.Count
+	}
+	return counts, nil
 }

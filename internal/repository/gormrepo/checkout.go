@@ -580,20 +580,8 @@ func (s *Store) FindDistinctAvailableAccounts(ctx context.Context, productPriceI
 		return 0, service.ErrNotFound
 	}
 
-	// NEC-256: an account is "used" by this customer for this product when any
-	// live slot is owned or reserved by them. Do not require a sent delivery:
-	// a pending/processing order already occupies that physical account.
-	notExistsSQL := "NOT EXISTS (" +
-		"SELECT 1 FROM inventory_slots s2 " +
-		"JOIN order_items oi2 ON oi2.id = s2.order_item_id " +
-		"JOIN orders o2 ON o2.id = oi2.order_id " +
-		"JOIN product_prices pp2 ON pp2.id = oi2.product_price_id " +
-		"WHERE s2.inventory_account_id = sl.inventory_account_id " +
-		"AND s2.status <> 'released' " +
-		"AND (o2.user_id = ? OR s2.reserved_by = ?) " +
-		"AND o2.status NOT IN ('cancelled', 'refunded', 'expired') " +
-		"AND pp2.product_id = ?" +
-		")"
+	// NEC-256: use the same anti-reuse rule as slot reservation.
+	notExistsSQL := distinctAccountNotUsedByCustomerSQL("?")
 
 	// Count distinct inventory accounts that:
 	// 1. Have available slots for this product_price_id
@@ -630,20 +618,9 @@ func (s *Store) reserveDistinctSlotsTx(tx *gorm.DB, productPriceID, userID strin
 		return nil, service.ErrNotFound
 	}
 
-	// NEC-256: an account is "used" by this customer for this product when any
-	// live slot is owned or reserved by them. Do not require a sent delivery:
-	// a pending/processing order already occupies that physical account.
-	notExistsSQL := "NOT EXISTS (" +
-		"SELECT 1 FROM inventory_slots s2 " +
-		"JOIN order_items oi2 ON oi2.id = s2.order_item_id " +
-		"JOIN orders o2 ON o2.id = oi2.order_id " +
-		"JOIN product_prices pp2 ON pp2.id = oi2.product_price_id " +
-		"WHERE s2.inventory_account_id = sl.inventory_account_id " +
-		"AND s2.status <> 'released' " +
-		"AND (o2.user_id = ? OR s2.reserved_by = ?) " +
-		"AND o2.status NOT IN ('cancelled', 'refunded', 'expired') " +
-		"AND pp2.product_id = ?" +
-		")"
+	// NEC-256: anti-reuse is independent of delivery status; see the shared
+	// clause for the full rule.
+	notExistsSQL := distinctAccountNotUsedByCustomerSQL("?")
 
 	notExistsArgs := []any{userID, userID, productID}
 	if len(excludeSlotIDs) > 0 {

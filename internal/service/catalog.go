@@ -37,6 +37,27 @@ type CatalogRepository interface {
 	GetProductBySlugWithStock(ctx context.Context, slug string) (*domain.ProductWithStock, error)
 }
 
+// catalogUserIDKey carries an optional authenticated customer through the
+// public catalog read path. The catalog endpoints are anonymous by design, so
+// a missing value is valid and means "do not filter per customer".
+type catalogUserIDKey struct{}
+
+// WithCatalogUserID attaches a signed-in customer to a catalog read. Only
+// callers that have already verified the user's identity should use it.
+func WithCatalogUserID(ctx context.Context, userID string) context.Context {
+	if userID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, catalogUserIDKey{}, userID)
+}
+
+// CatalogUserIDFromContext returns the optional customer id used to filter
+// distinct-account counts. An empty string means the request is anonymous.
+func CatalogUserIDFromContext(ctx context.Context) string {
+	userID, _ := ctx.Value(catalogUserIDKey{}).(string)
+	return userID
+}
+
 // ProductFilter is the single, validated catalog filter shared by the public
 // and admin list endpoints. A nil Active returns both states (admin); a public
 // caller always sets it to true so inactive products never leak.

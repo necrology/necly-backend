@@ -121,6 +121,12 @@ type ProductWithStock struct {
 type ProductPriceWithStock struct {
 	ProductPrice
 	AvailableSlots int `json:"available_slots"`
+	// MaxDistinctAccounts is the number of distinct inventory accounts with an
+	// available slot for this price. When an authenticated customer is known,
+	// accounts already used by that customer for the same product are excluded.
+	// On the anonymous public catalog path this value is NOT filtered per
+	// customer; it only counts accounts that currently have a free slot.
+	MaxDistinctAccounts int `json:"max_distinct_accounts"`
 }
 
 type ProductDuration struct {
