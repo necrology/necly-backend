@@ -167,8 +167,11 @@ func TestW15AdminInventoryUpdateContractExercisesTheRealStore(t *testing.T) {
 	if updated.SharingLimit != 4 {
 		t.Fatalf("sharing_limit = %d, want 4", updated.SharingLimit)
 	}
-	if updated.TotalSlots != 3 || updated.AvailableSlots != 3 || updated.UsedSlots != 0 || updated.RemainingSlots != 1 {
-		t.Fatalf("derived counters = %+v, want total=3 available=3 used=0 remaining=1", updated)
+	// New formula: used = total - available = 3 - 3 = 0
+	// effectiveLimit = min(4, 5) = 4
+	// remaining = effectiveLimit - used = 4 - 0 = 4 (capacity headroom)
+	if updated.TotalSlots != 3 || updated.AvailableSlots != 3 || updated.UsedSlots != 0 || updated.RemainingSlots != 4 {
+		t.Fatalf("derived counters = %+v, want total=3 available=3 used=0 remaining=4", updated)
 	}
 	if !updated.Sellable {
 		t.Fatal("active non-expired account should be sellable")
@@ -196,8 +199,8 @@ func TestW15AdminInventoryUpdateContractExercisesTheRealStore(t *testing.T) {
 	if err := json.Unmarshal(getPayload, &fetched); err != nil {
 		t.Fatal(err)
 	}
-	if fetched.TotalSlots != 3 || fetched.RemainingSlots != 1 || !fetched.Sellable {
-		t.Fatalf("GET derived counters = %+v, want total=3 remaining=1 sellable=true", fetched)
+	if fetched.TotalSlots != 3 || fetched.RemainingSlots != 4 || !fetched.Sellable {
+		t.Fatalf("GET derived counters = %+v, want total=3 remaining=4 sellable=true", fetched)
 	}
 
 	// NEC-121: the PATCH route binds the separate login and mailbox fields. The

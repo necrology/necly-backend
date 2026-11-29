@@ -28,8 +28,11 @@ func TestApplyAccountDerivedAggregatesAssignedUsersAndReviewFlag(t *testing.T) {
 	if account.AssignedUsers != 3 {
 		t.Fatalf("assigned_users = %d, want 3 (legacy alias of used_users)", account.AssignedUsers)
 	}
-	if account.RemainingSlots != 1 {
-		t.Fatalf("remaining_slots = %d, want 1", account.RemainingSlots)
+	// New formula: used = total - available = 4 - 2 = 2
+	// effectiveLimit = min(5, 5) = 5
+	// remaining = effectiveLimit - used = 5 - 2 = 3 (capacity headroom, NOT capped at available)
+	if account.RemainingSlots != 3 {
+		t.Fatalf("remaining_slots = %d, want 3", account.RemainingSlots)
 	}
 	if account.DaysRemaining == nil || *account.DaysRemaining != 3 {
 		t.Fatalf("days_remaining = %v, want 3", account.DaysRemaining)
@@ -51,8 +54,11 @@ func TestApplyAccountDerivedFlagsLegacyLimitAboveFive(t *testing.T) {
 	if !account.NeedsReview {
 		t.Fatal("legacy sharing_limit above five must be flagged needs_review")
 	}
-	if account.RemainingSlots != 4 {
-		t.Fatalf("remaining_slots = %d, want 4", account.RemainingSlots)
+	// New formula: used = total - available = 6 - 1 = 5
+	// effectiveLimit = min(10, 5) = 5
+	// remaining = effectiveLimit - used = 5 - 5 = 0 (capacity headroom)
+	if account.RemainingSlots != 0 {
+		t.Fatalf("remaining_slots = %d, want 0", account.RemainingSlots)
 	}
 	if service.MaxSharingLimit != 5 {
 		t.Fatalf("MaxSharingLimit = %d, want 5", service.MaxSharingLimit)

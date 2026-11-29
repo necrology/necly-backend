@@ -113,11 +113,24 @@ func applyAccountDerived(account *domain.InventoryAccount, total, available, ass
 	account.UsedSlots = account.TotalSlots - account.AvailableSlots
 	account.UsedUsers = int(assigned)
 	account.AssignedUsers = account.UsedUsers
-	if account.SharingLimit > account.TotalSlots {
-		account.RemainingSlots = account.SharingLimit - account.TotalSlots
-	} else {
-		account.RemainingSlots = 0
+	// RemainingSlots = total capacity headroom under the sharing limit.
+	// This represents "how many more slots can be sold/assigned in total"
+	// (currently available + creatable to reach the limit).
+	// effectiveLimit = min(sharing_limit, MaxSharingLimit). Used = slots not available.
+	// RemainingSlots = effectiveLimit - used (floored at 0, NOT capped at available).
+	used := total - available
+	effectiveLimit := account.SharingLimit
+	if effectiveLimit > service.MaxSharingLimit {
+		effectiveLimit = service.MaxSharingLimit
 	}
+	if effectiveLimit < 1 {
+		effectiveLimit = 1
+	}
+	remaining := int64(effectiveLimit) - used
+	if remaining < 0 {
+		remaining = 0
+	}
+	account.RemainingSlots = int(remaining)
 	account.Sellable = account.Status == "active" && (account.ExpiresAt == nil || account.ExpiresAt.After(now))
 	account.NeedsReview = account.SharingLimit > service.MaxSharingLimit || account.TotalSlots > service.MaxSharingLimit
 	account.OTPConfigured = len(account.OTPSecretEncrypted) > 0

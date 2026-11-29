@@ -162,6 +162,11 @@ type CheckoutRepository interface {
 	// delivery with status 'sent' for the given product. This is used to
 	// enforce the one-purchase-per-product rule before creating an order.
 	UserHasSentDeliveryForProduct(ctx context.Context, userID, productID string) (bool, error)
+	// UserHasActiveOrderForProduct reports whether the user already has an
+	// active order (processing, shipped, delivered, completed) for the given
+	// product. This enforces the 1-account-1x rule across the entire order
+	// lifecycle, not just after delivery is sent.
+	UserHasActiveOrderForProduct(ctx context.Context, userID, productID string) (bool, error)
 }
 
 type CheckoutResult struct {
@@ -328,10 +333,10 @@ func (s *CheckoutService) Checkout(ctx context.Context, input CheckoutInput) (*C
 }
 
 // rejectRepeatProduct enforces "one Necly account = one purchase per product".
-// Only a delivered (sent) delivery counts: a pending payment or an undelivered
-// order must not lock the buyer out, otherwise a failed checkout would ban them
-// from that product forever. Every product in the cart is checked, so a cart
-// mixing an owned product with a new one is rejected as a whole.
+// It checks for any active order (processing, shipped, delivered, completed)
+// for the same product, not just sent deliveries. It also rejects quantity > 1
+// for products subject to the 1-account-1x rule. Cancelled/refunded/expired
+// orders do NOT block a new checkout (per baris 136).
 func (s *CheckoutService) rejectRepeatProduct(ctx context.Context, input CheckoutInput) error {
 	priceIDs := make([]string, 0, len(input.Items))
 	for _, item := range input.Items {
@@ -341,22 +346,22 @@ func (s *CheckoutService) rejectRepeatProduct(ctx context.Context, input Checkou
 	if err != nil {
 		return fmt.Errorf("load product ids: %w", err)
 	}
-	// The map is keyed by price id, so the same product can appear twice when it
-	// has several price rows (different durations). De-duplicate before querying.
-	checked := make(map[string]struct{}, len(productIDMap))
-	for _, productID := range productIDMap {
-		if productID == "" {
-			continue
+	// Collect max quantity per product (handles multiple price IDs for same product).
+	maxQtyPerProduct := make(map[string]int, len(productIDMap))
+	for _, item := range input.Items {
+		if pid, ok := productIDMap[item.ProductPriceID]; ok && pid != "" {
+			if item.Quantity > maxQtyPerProduct[pid] {
+				maxQtyPerProduct[pid] = item.Quantity
+			}
 		}
-		if _, done := checked[productID]; done {
-			continue
-		}
-		checked[productID] = struct{}{}
-		hasSent, err := s.repo.UserHasSentDeliveryForProduct(ctx, input.UserID, productID)
+	}
+	// Check each product once: active order + quantity > 1.
+	for productID, maxQty := range maxQtyPerProduct {
+		hasActive, err := s.repo.UserHasActiveOrderForProduct(ctx, input.UserID, productID)
 		if err != nil {
 			return fmt.Errorf("check existing subscription: %w", err)
 		}
-		if hasSent {
+		if hasActive || maxQty > 1 {
 			return ErrProductAlreadySubscribed
 		}
 	}

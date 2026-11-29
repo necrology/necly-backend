@@ -655,12 +655,21 @@ func (s *Store) LoadDeliveryOptions(ctx context.Context, orderID string) ([]serv
 			if err != nil {
 				return nil, err
 			}
-			used, err := accountUsedByCustomerTx(s.db.WithContext(ctx), account.ID, order.UserID, meta.ProductID, order.ID)
+			usedByCustomer, err := accountUsedByCustomerTx(s.db.WithContext(ctx), account.ID, order.UserID, meta.ProductID, order.ID)
 			if err != nil {
 				return nil, err
 			}
 			limit := effectiveSharingLimit(account)
-			remaining := limit - int(usage.Rows) - assignedPerAccount[account.ID]
+			var available int64
+			if err := s.db.WithContext(ctx).Model(&domain.InventorySlot{}).
+				Where("inventory_account_id = ? AND status = ?", account.ID, "available").
+				Count(&available).Error; err != nil {
+				return nil, fmt.Errorf("count available slots: %w", err)
+			}
+			usedSlots := usage.Rows - available
+			// RemainingSlots = total capacity headroom under the sharing limit.
+			// effectiveLimit - usedSlots - assignedToCurrentItem (floored at 0, NOT capped at available).
+			remaining := int64(limit) - usedSlots - int64(assignedPerAccount[account.ID])
 			if remaining < 0 {
 				remaining = 0
 			}
@@ -676,7 +685,7 @@ func (s *Store) LoadDeliveryOptions(ctx context.Context, orderID string) ([]serv
 			if !buyerAssigned {
 				addedUsers = 1
 			}
-			canAssign := !used && int(usage.Rows)+item.Quantity <= limit &&
+			canAssign := !usedByCustomer && int(usage.Rows)+item.Quantity <= limit &&
 				usage.Users+addedUsers <= int64(service.MaxSharingLimit)
 			options = append(options, service.DeliveryAccountOption{
 				InventoryAccountID: account.ID,
@@ -688,8 +697,8 @@ func (s *Store) LoadDeliveryOptions(ctx context.Context, orderID string) ([]serv
 				UsedUsers:          usedUsers,
 				AssignedUsers:      usedUsers,
 				UsedSlots:          int(usage.Rows) + assignedPerAccount[account.ID],
-				RemainingSlots:     remaining,
-				UsedByCustomer:     used,
+				RemainingSlots:     int(remaining),
+				UsedByCustomer:     usedByCustomer,
 				AssignedToItem:     assignedPerAccount[account.ID] > 0,
 				CanAssign:          canAssign,
 			})

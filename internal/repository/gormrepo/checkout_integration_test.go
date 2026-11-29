@@ -392,22 +392,46 @@ func TestConcurrentIdenticalRetriesCreateOneLogicalCheckout(t *testing.T) {
 
 func TestOutOfStockFailsAtomically(t *testing.T) {
 	fixture := newCheckoutFixture(t)
+	// Exhaust all slots for fixture.price so the next checkout hits out-of-stock.
+	if err := fixture.db.Model(&domain.InventorySlot{}).
+		Where("product_price_id = ?", fixture.price).
+		Update("status", "reserved").Error; err != nil {
+		t.Fatalf("reserve all slots: %v", err)
+	}
 	provider := &stubProvider{}
 	svc := fixture.service(provider)
 	input := fixture.input(fixture.userA, "fixture-oos-0001", "")
-	input.Items = []service.CheckoutItemInput{{ProductPriceID: fixture.price, Quantity: 3}}
+	// Quantity 1 with zero available slots should fail with ErrOutOfStock.
+	input.Items = []service.CheckoutItemInput{{ProductPriceID: fixture.price, Quantity: 1}}
 	if _, err := svc.Checkout(context.Background(), input); !errors.Is(err, service.ErrOutOfStock) {
 		t.Fatalf("error = %v, want ErrOutOfStock", err)
 	}
 	if provider.calls.Load() != 0 {
 		t.Fatalf("provider calls = %d, want 0", provider.calls.Load())
 	}
-	assertCheckoutMutationCounts(t, fixture.db, 0, 0, 3)
+	assertCheckoutMutationCounts(t, fixture.db, 0, 0, 1)
 	var attempts int64
 	fixture.db.Model(&domain.CheckoutAttempt{}).Count(&attempts)
 	if attempts != 0 {
 		t.Fatalf("attempt rows = %d, want 0 after rollback", attempts)
 	}
+}
+
+// TestCheckoutRejectsQuantityGreaterThanOneForSingleAccountRule verifies that
+// the 1-account-1x rule rejects quantity > 1 even on a first checkout.
+func TestCheckoutRejectsQuantityGreaterThanOneForSingleAccountRule(t *testing.T) {
+	fixture := newCheckoutFixture(t)
+	provider := &stubProvider{}
+	svc := fixture.service(provider)
+	input := fixture.input(fixture.userA, "fixture-qty-gt-1", "")
+	input.Items = []service.CheckoutItemInput{{ProductPriceID: fixture.price, Quantity: 2}}
+	if _, err := svc.Checkout(context.Background(), input); !errors.Is(err, service.ErrProductAlreadySubscribed) {
+		t.Fatalf("error = %v, want ErrProductAlreadySubscribed", err)
+	}
+	if provider.calls.Load() != 0 {
+		t.Fatalf("provider calls = %d, want 0", provider.calls.Load())
+	}
+	assertCheckoutMutationCounts(t, fixture.db, 0, 0, 3)
 }
 
 func TestExpectedSubtotalMismatchReturnsReviewableConflict(t *testing.T) {

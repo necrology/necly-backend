@@ -116,6 +116,10 @@ func (r *atomicStockRepository) UserHasSentDeliveryForProduct(_ context.Context,
 	return false, nil
 }
 
+func (r *atomicStockRepository) UserHasActiveOrderForProduct(_ context.Context, _, _ string) (bool, error) {
+	return false, nil
+}
+
 // subscribedRepository simulates a buyer who received an account for
 // "product-price-1". The subscription is switched on after a checkout so the
 // first purchase is allowed and later ones are not.
@@ -126,6 +130,12 @@ type subscribedRepository struct {
 }
 
 func (r *subscribedRepository) UserHasSentDeliveryForProduct(_ context.Context, _ string, productID string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.subscribed && productID == "product-price-1", nil
+}
+
+func (r *subscribedRepository) UserHasActiveOrderForProduct(_ context.Context, _ string, productID string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.subscribed && productID == "product-price-1", nil
@@ -227,6 +237,10 @@ type mixedCartRepository struct {
 }
 
 func (r *mixedCartRepository) UserHasSentDeliveryForProduct(_ context.Context, _ string, productID string) (bool, error) {
+	return productID == "product-price-owned", nil
+}
+
+func (r *mixedCartRepository) UserHasActiveOrderForProduct(_ context.Context, _ string, productID string) (bool, error) {
 	return productID == "product-price-owned", nil
 }
 
@@ -339,6 +353,10 @@ func (r *leaseRecoveryRepository) GetProductIDsByPriceIDs(_ context.Context, pri
 }
 
 func (r *leaseRecoveryRepository) UserHasSentDeliveryForProduct(_ context.Context, _, _ string) (bool, error) {
+	return false, nil
+}
+
+func (r *leaseRecoveryRepository) UserHasActiveOrderForProduct(_ context.Context, _, _ string) (bool, error) {
 	return false, nil
 }
 
