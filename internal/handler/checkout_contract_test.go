@@ -71,6 +71,10 @@ func (r *checkoutHTTPRepository) UserHasSentDeliveryForProduct(_ context.Context
 	return false, nil
 }
 
+func (r *checkoutHTTPRepository) UserHasActiveOrderForProduct(_ context.Context, _, _ string) (bool, error) {
+	return false, nil
+}
+
 type checkoutHTTPProvider struct{}
 
 func (checkoutHTTPProvider) Name() string { return "mock" }

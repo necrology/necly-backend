@@ -512,6 +512,24 @@ func (s *Store) UserHasSentDeliveryForProduct(ctx context.Context, userID, produ
 	return count > 0, nil
 }
 
+// UserHasActiveOrderForProduct checks if the user already has an active order
+// for the given product. An active order is one with status in
+// activeOrderStatusForSubscription (processing, shipped, delivered, completed).
+// This enforces the 1-account-1x rule across the entire order lifecycle,
+// not just after delivery is sent.
+func (s *Store) UserHasActiveOrderForProduct(ctx context.Context, userID, productID string) (bool, error) {
+	var count int64
+	err := s.db.WithContext(ctx).Table("order_items oi").
+		Joins("JOIN orders o ON o.id = oi.order_id").
+		Joins("JOIN product_prices pp ON pp.id = oi.product_price_id").
+		Where("o.user_id = ? AND pp.product_id = ? AND o.status IN ?", userID, productID, activeOrderStatusForSubscription).
+		Count(&count).Error
+	if err != nil {
+		return false, fmt.Errorf("check user active order: %w", err)
+	}
+	return count > 0, nil
+}
+
 // GetProductIDsByPriceIDs returns a map of priceID -> productID for the given price IDs.
 func (s *Store) GetProductIDsByPriceIDs(ctx context.Context, priceIDs []string) (map[string]string, error) {
 	if len(priceIDs) == 0 {
