@@ -169,6 +169,13 @@ type CheckoutRepository interface {
 	// If idempotencyKey is non-empty, orders with that key are excluded from
 	// the check (to allow idempotent retries of the same checkout).
 	UserHasActiveOrderForProduct(ctx context.Context, userID, productID, idempotencyKey string) (bool, error)
+	// FindDistinctAvailableAccounts returns the number of distinct inventory
+	// accounts that have available slots for the given product price and have
+	// not been used by this customer for the same product.
+	FindDistinctAvailableAccounts(ctx context.Context, productPriceID, userID string, quantity int) (int64, error)
+	// ReserveDistinctSlots reserves slots from distinct inventory accounts for
+	// the given order item. Each account contributes at most one slot.
+	ReserveDistinctSlots(ctx context.Context, cmd CheckoutCommand, orderItem *domain.OrderItem, productPriceID, userID string, quantity int, now, paymentDueAt time.Time) ([]domain.InventorySlot, error)
 }
 
 type CheckoutResult struct {
@@ -211,6 +218,19 @@ type QuantityExceedsStockError struct {
 
 func (e *QuantityExceedsStockError) Error() string {
 	return fmt.Sprintf("Stok tidak cukup untuk kuantitas yang diminta. Sisa stok: %d", e.Available)
+}
+
+// InsufficientDistinctAccountsError reports that the requested quantity
+// exceeds the number of distinct inventory accounts that have available
+// slots and have not been used by this customer for the same product.
+// This enforces the business rule: qty N requires N different accounts.
+type InsufficientDistinctAccountsError struct {
+	Available int64
+	Requested int64
+}
+
+func (e *InsufficientDistinctAccountsError) Error() string {
+	return fmt.Sprintf("Stok akun berbeda tidak mencukupi. Tersedia %d akun berbeda, Anda meminta %d", e.Available, e.Requested)
 }
 
 type CheckoutService struct {

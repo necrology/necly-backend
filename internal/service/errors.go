@@ -23,6 +23,11 @@ var (
 	// log-only sender that would leak activation/reset links into server logs.
 	ErrMailUnavailable = errors.New("Layanan email belum tersedia")
 	ErrOutOfStock      = errors.New("Slot akun langganan tidak mencukupi atau sedang habis")
+	// ErrInsufficientDistinctAccounts is returned when the requested quantity
+	// exceeds the number of distinct inventory accounts that have available
+	// slots and have not been used by this customer for the same product.
+	// This enforces the business rule: qty N requires N different accounts.
+	ErrInsufficientDistinctAccounts = errors.New("Stok akun berbeda tidak mencukupi. Tersedia {{available}} akun berbeda, Anda meminta {{requested}}")
 	// Slot tidak bisa berdiri sendiri: barisnya wajib menunjuk satu akun induk
 	// (inventory_slots.inventory_account_id NOT NULL), jadi akun produk harus
 	// dibuat lebih dulu.

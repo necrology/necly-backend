@@ -209,15 +209,10 @@ func (s *Store) BeginCheckout(ctx context.Context, cmd service.CheckoutCommand) 
 					break
 				}
 			}
-			slots := make([]domain.InventorySlot, 0, item.Quantity)
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-				Where("product_price_id = ? AND status = ?", item.ProductPriceID, "available").
-				Limit(item.Quantity).
-				Find(&slots).Error; err != nil {
-				return fmt.Errorf("lock slots: %w", err)
-			}
-			if len(slots) < item.Quantity {
-				return &service.QuantityExceedsStockError{Available: int64(len(slots)), Requested: int64(item.Quantity)}
+			// Reserve slots from distinct inventory accounts (max 1 slot per account per order item).
+			slots, err := s.reserveDistinctSlotsTx(tx, item.ProductPriceID, cmd.UserID, item.Quantity, now, cmd.PaymentDueAt)
+			if err != nil {
+				return err
 			}
 			orderItem := domain.OrderItem{
 				ID:             uuid.NewString(),
@@ -559,4 +554,133 @@ func (s *Store) GetProductIDsByPriceIDs(ctx context.Context, priceIDs []string) 
 		result[p.ID] = p.ProductID
 	}
 	return result, nil
+}
+
+// FindDistinctAvailableAccounts returns the number of distinct inventory
+// accounts that have available slots for the given product price and have
+// not been used by this customer for the same product.
+func (s *Store) FindDistinctAvailableAccounts(ctx context.Context, productPriceID, userID string, quantity int) (int64, error) {
+	// First get the product ID for the price
+	var productID string
+	err := s.db.WithContext(ctx).Model(&domain.ProductPrice{}).
+		Select("product_id").
+		Where("id = ?", productPriceID).
+		Scan(&productID).Error
+	if err != nil {
+		return 0, fmt.Errorf("load product id: %w", err)
+	}
+	if productID == "" {
+		return 0, service.ErrNotFound
+	}
+
+	notExistsSQL := "NOT EXISTS (" +
+		"SELECT 1 FROM inventory_slots s2 " +
+		"JOIN order_items oi2 ON oi2.id = s2.order_item_id " +
+		"JOIN orders o2 ON o2.id = oi2.order_id " +
+		"JOIN product_prices pp2 ON pp2.id = oi2.product_price_id " +
+		"JOIN order_deliveries d2 ON d2.order_item_id = oi2.id " +
+		"WHERE s2.inventory_account_id = sl.inventory_account_id " +
+		"AND s2.status <> 'released' " +
+		"AND o2.user_id = ? " +
+		"AND pp2.product_id = ? " +
+		"AND d2.status = ?" +
+		")"
+
+	// Count distinct inventory accounts that:
+	// 1. Have available slots for this product_price_id
+	// 2. Are active and not expired
+	// 3. Have not been used by this customer for this product (via sent delivery)
+	var count int64
+	err = s.db.WithContext(ctx).Table("inventory_slots sl").
+		Select("COUNT(DISTINCT sl.inventory_account_id)").
+		Joins("JOIN inventory_accounts ia ON ia.id = sl.inventory_account_id").
+		Where("sl.product_price_id = ? AND sl.status = ?", productPriceID, "available").
+		Where("ia.status = ? AND (ia.expires_at IS NULL OR ia.expires_at > ?)", "active", time.Now().UTC()).
+		Where(notExistsSQL, userID, productID, domain.DeliverySent).
+		Scan(&count).Error
+	if err != nil {
+		return 0, fmt.Errorf("count distinct available accounts: %w", err)
+	}
+	return count, nil
+}
+
+// reserveDistinctSlotsTx reserves slots from distinct inventory accounts for
+// the given order item. Each account contributes at most one slot.
+// This is the core implementation of the business rule: qty N requires N different accounts.
+func (s *Store) reserveDistinctSlotsTx(tx *gorm.DB, productPriceID, userID string, quantity int, now, paymentDueAt time.Time) ([]domain.InventorySlot, error) {
+	// First get the product ID for the price
+	var productID string
+	err := tx.Model(&domain.ProductPrice{}).
+		Select("product_id").
+		Where("id = ?", productPriceID).
+		Scan(&productID).Error
+	if err != nil {
+		return nil, fmt.Errorf("load product id: %w", err)
+	}
+	if productID == "" {
+		return nil, service.ErrNotFound
+	}
+
+	notExistsSQL := "NOT EXISTS (" +
+		"SELECT 1 FROM inventory_slots s2 " +
+		"JOIN order_items oi2 ON oi2.id = s2.order_item_id " +
+		"JOIN orders o2 ON o2.id = oi2.order_id " +
+		"JOIN product_prices pp2 ON pp2.id = oi2.product_price_id " +
+		"JOIN order_deliveries d2 ON d2.order_item_id = oi2.id " +
+		"WHERE s2.inventory_account_id = sl.inventory_account_id " +
+		"AND s2.status <> 'released' " +
+		"AND o2.user_id = ? " +
+		"AND pp2.product_id = ? " +
+		"AND d2.status = ?" +
+		")"
+
+	// Find available slots from distinct accounts that haven't been used by this customer
+	// We need to lock the slots and accounts to prevent race conditions
+	var slots []domain.InventorySlot
+	err = tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+		Table("inventory_slots sl").
+		Select("sl.*").
+		Joins("JOIN inventory_accounts ia ON ia.id = sl.inventory_account_id").
+		Where("sl.product_price_id = ? AND sl.status = ?", productPriceID, "available").
+		Where("ia.status = ? AND (ia.expires_at IS NULL OR ia.expires_at > ?)", "active", now).
+		Where(notExistsSQL, userID, productID, domain.DeliverySent).
+		Order("sl.inventory_account_id, sl.created_at").
+		Limit(quantity * 5). // Fetch more than needed to allow distinct account filtering in Go
+		Find(&slots).Error
+	if err != nil {
+		return nil, fmt.Errorf("find available slots: %w", err)
+	}
+
+	// Filter to get at most 1 slot per distinct inventory_account_id
+	seenAccounts := make(map[string]bool)
+	distinctSlots := make([]domain.InventorySlot, 0, quantity)
+	for _, slot := range slots {
+		if !seenAccounts[slot.InventoryAccountID] {
+			seenAccounts[slot.InventoryAccountID] = true
+			distinctSlots = append(distinctSlots, slot)
+			if len(distinctSlots) == quantity {
+				break
+			}
+		}
+	}
+
+	if len(distinctSlots) < quantity {
+		return nil, &service.InsufficientDistinctAccountsError{
+			Available: int64(len(distinctSlots)),
+			Requested: int64(quantity),
+		}
+	}
+
+	return distinctSlots, nil
+}
+
+// ReserveDistinctSlots is the public interface method that wraps the transaction.
+func (s *Store) ReserveDistinctSlots(ctx context.Context, cmd service.CheckoutCommand, orderItem *domain.OrderItem, productPriceID, userID string, quantity int, now, paymentDueAt time.Time) ([]domain.InventorySlot, error) {
+	var slots []domain.InventorySlot
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		slots, err = s.reserveDistinctSlotsTx(tx, productPriceID, userID, quantity, now, paymentDueAt)
+		return err
+	})
+	return slots, err
 }

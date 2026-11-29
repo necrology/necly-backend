@@ -120,6 +120,18 @@ func (r *atomicStockRepository) UserHasActiveOrderForProduct(_ context.Context, 
 	return false, nil
 }
 
+func (r *atomicStockRepository) FindDistinctAvailableAccounts(_ context.Context, _, _ string, _ int) (int64, error) {
+	return int64(r.stock), nil
+}
+
+func (r *atomicStockRepository) ReserveDistinctSlots(_ context.Context, _ CheckoutCommand, _ *domain.OrderItem, _, _ string, quantity int, _, _ time.Time) ([]domain.InventorySlot, error) {
+	slots := make([]domain.InventorySlot, quantity)
+	for i := 0; i < quantity; i++ {
+		slots[i] = domain.InventorySlot{ID: fmt.Sprintf("slot-%d", i)}
+	}
+	return slots, nil
+}
+
 // subscribedRepository simulates a buyer who received an account for
 // "product-price-1". The subscription is switched on after a checkout so the
 // first purchase is allowed and later ones are not.
@@ -358,6 +370,18 @@ func (r *leaseRecoveryRepository) UserHasSentDeliveryForProduct(_ context.Contex
 
 func (r *leaseRecoveryRepository) UserHasActiveOrderForProduct(_ context.Context, _, _, _ string) (bool, error) {
 	return false, nil
+}
+
+func (r *leaseRecoveryRepository) FindDistinctAvailableAccounts(_ context.Context, _, _ string, _ int) (int64, error) {
+	return 1, nil
+}
+
+func (r *leaseRecoveryRepository) ReserveDistinctSlots(_ context.Context, _ CheckoutCommand, _ *domain.OrderItem, _, _ string, quantity int, _, _ time.Time) ([]domain.InventorySlot, error) {
+	slots := make([]domain.InventorySlot, quantity)
+	for i := 0; i < quantity; i++ {
+		slots[i] = domain.InventorySlot{ID: fmt.Sprintf("slot-%d", i)}
+	}
+	return slots, nil
 }
 
 func TestWaiterRecoversStaleReservationWithoutDoubleClaim(t *testing.T) {

@@ -1174,6 +1174,7 @@ func (r *Router) checkout(c *fiber.Ctx) error {
 }
 
 func writeCheckoutError(c *fiber.Ctx, err error) error {
+	var distinctErr *service.InsufficientDistinctAccountsError
 	var priceChanged *service.PriceChangedError
 	var qtyExceeds *service.QuantityExceedsStockError
 	switch {
@@ -1197,6 +1198,11 @@ func writeCheckoutError(c *fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"error": qtyExceeds.Error(), "code": "out_of_stock",
 			"available": qtyExceeds.Available, "requested": qtyExceeds.Requested,
+		})
+	case errors.As(err, &distinctErr):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"error": distinctErr.Error(), "code": "insufficient_distinct_accounts",
+			"available_accounts": distinctErr.Available, "requested": distinctErr.Requested,
 		})
 	case errors.Is(err, service.ErrOutOfStock):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{

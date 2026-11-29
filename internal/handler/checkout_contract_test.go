@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"fmt"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/recover"
 	"github.com/necly/services/internal/domain"
@@ -73,6 +74,18 @@ func (r *checkoutHTTPRepository) UserHasSentDeliveryForProduct(_ context.Context
 
 func (r *checkoutHTTPRepository) UserHasActiveOrderForProduct(_ context.Context, _, _, _ string) (bool, error) {
 	return false, nil
+}
+
+func (r *checkoutHTTPRepository) FindDistinctAvailableAccounts(_ context.Context, _, _ string, _ int) (int64, error) {
+	return 1, nil
+}
+
+func (r *checkoutHTTPRepository) ReserveDistinctSlots(_ context.Context, _ service.CheckoutCommand, _ *domain.OrderItem, _, _ string, quantity int, _, _ time.Time) ([]domain.InventorySlot, error) {
+	slots := make([]domain.InventorySlot, quantity)
+	for i := 0; i < quantity; i++ {
+		slots[i] = domain.InventorySlot{ID: fmt.Sprintf("slot-%d", i)}
+	}
+	return slots, nil
 }
 
 type checkoutHTTPProvider struct{}

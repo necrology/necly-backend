@@ -24,6 +24,8 @@ import (
 //   - selecting, moving and replacing accounts all happen under row locks so
 //     two admins cannot oversubscribe an account;
 //   - the access window is per buyer slot, not the account expiry.
+//   - NEC-256: qty N requires N distinct inventory accounts. One customer = one
+//     physical account. Buying more than 1 = use different accounts per stock.
 
 // effectiveSharingLimit applies the five-user product rule on top of the stored
 // sharing_limit. Legacy accounts above five keep their existing rows but cannot
@@ -208,6 +210,67 @@ func (s *Store) findUnusedAccountTx(tx *gorm.DB, productID, userID, excludeOrder
 	return "", nil
 }
 
+// findDistinctUnusedAccountsTx finds 'quantity' distinct unused accounts for the
+// given product and user. Each account can contribute at most 1 slot.
+// Returns the list of account IDs, or error if not enough distinct accounts.
+func (s *Store) findDistinctUnusedAccountsTx(tx *gorm.DB, productID, userID, excludeOrderID, orderItemID string, quantity int, now time.Time, exclude map[string]bool) ([]string, error) {
+	var accounts []domain.InventoryAccount
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("product_id = ? AND status = ? AND (expires_at IS NULL OR expires_at > ?)", productID, "active", now).
+		Order("created_at ASC, id ASC").
+		Find(&accounts).Error; err != nil {
+		return nil, fmt.Errorf("load candidate accounts: %w", err)
+	}
+
+	var chosen []string
+	for _, account := range accounts {
+		if exclude[account.ID] {
+			continue
+		}
+		limit := effectiveSharingLimit(account)
+		if 1 > limit { // Each account contributes at most 1 slot
+			continue
+		}
+		usage, err := accountUsageExcludingItemTx(tx, account.ID, orderItemID)
+		if err != nil {
+			return nil, err
+		}
+		if usage.Rows+1 > int64(limit) {
+			continue
+		}
+		buyerAssigned, err := accountUserAssignedTx(tx, account.ID, userID, orderItemID)
+		if err != nil {
+			return nil, err
+		}
+		addedUsers := int64(0)
+		if !buyerAssigned {
+			addedUsers = 1
+		}
+		if usage.Users+addedUsers > int64(service.MaxSharingLimit) {
+			continue
+		}
+		used, err := accountUsedByCustomerTx(tx, account.ID, userID, productID, excludeOrderID)
+		if err != nil {
+			return nil, err
+		}
+		if used {
+			continue
+		}
+		chosen = append(chosen, account.ID)
+		if len(chosen) == quantity {
+			break
+		}
+	}
+
+	if len(chosen) < quantity {
+		return nil, &service.InsufficientDistinctAccountsError{
+			Available: int64(len(chosen)),
+			Requested: int64(quantity),
+		}
+	}
+	return chosen, nil
+}
+
 func (s *Store) loadDeliveryContextTx(tx *gorm.DB, orderID, deliveryID string) (*domain.Order, *domain.OrderDelivery, *domain.OrderItem, deliveryItemMeta, []domain.InventorySlot, error) {
 	var order domain.Order
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", orderID).First(&order).Error; err != nil {
@@ -247,8 +310,8 @@ func (s *Store) loadDeliveryContextTx(tx *gorm.DB, orderID, deliveryID string) (
 
 // PrepareDeliveryAssignment is the automatic selection path used right before
 // the first email. It keeps the current assignment when every account is still
-// active, not reused and has room; otherwise it moves the item's slots to a
-// fresh account.
+// active, not reused and has room; otherwise it moves the item's slots to
+// distinct fresh accounts (NEC-256: qty N requires N different accounts).
 func (s *Store) PrepareDeliveryAssignment(ctx context.Context, orderID, orderItemID string, now time.Time) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var order domain.Order
@@ -316,21 +379,30 @@ func (s *Store) PrepareDeliveryAssignment(ctx context.Context, orderID, orderIte
 				break
 			}
 		}
+		// NEC-256: Also validate that we have enough distinct accounts for the quantity
+		if currentAssignmentsValid && len(accountIDs) < item.Quantity {
+			currentAssignmentsValid = false
+		}
 		if currentAssignmentsValid {
 			return nil
 		}
 
-		chosen, err := s.findUnusedAccountTx(tx, meta.ProductID, order.UserID, order.ID, item.ID, item.Quantity, now, nil)
+		// Find distinct unused accounts for each slot
+		chosenAccounts, err := s.findDistinctUnusedAccountsTx(tx, meta.ProductID, order.UserID, order.ID, item.ID, item.Quantity, now, nil)
 		if err != nil {
 			return err
 		}
-		if chosen == "" {
-			return service.ErrNoAlternativeAccount
-		}
-		if err := tx.Model(&domain.InventorySlot{}).
-			Where("order_item_id = ? AND status <> ?", item.ID, "released").
-			Updates(map[string]any{"inventory_account_id": chosen, "updated_at": now}).Error; err != nil {
-			return fmt.Errorf("move delivery slots: %w", err)
+
+		// Assign each slot to a different account
+		for i, slot := range slots {
+			if i >= len(chosenAccounts) {
+				break
+			}
+			if err := tx.Model(&domain.InventorySlot{}).
+				Where("id = ?", slot.ID).
+				Updates(map[string]any{"inventory_account_id": chosenAccounts[i], "updated_at": now}).Error; err != nil {
+				return fmt.Errorf("move delivery slot %s: %w", slot.ID, err)
+			}
 		}
 		return nil
 	})
@@ -338,7 +410,9 @@ func (s *Store) PrepareDeliveryAssignment(ctx context.Context, orderID, orderIte
 
 // AssignDeliveryAccount handles the explicit admin choice. It validates the
 // target under locks, enforces the anti-reuse rule and moves every slot of the
-// item in one transaction.
+// item in one transaction. NEC-256: if quantity > 1, the admin's chosen account
+// gets the first slot, and additional distinct accounts are auto-selected for
+// remaining slots.
 func (s *Store) AssignDeliveryAccount(ctx context.Context, orderID, deliveryID, accountID string, now time.Time) (*domain.OrderDelivery, error) {
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		order, delivery, item, meta, slots, err := s.loadDeliveryContextTx(tx, orderID, deliveryID)
@@ -387,18 +461,45 @@ func (s *Store) AssignDeliveryAccount(ctx context.Context, orderID, deliveryID, 
 		if err != nil {
 			return err
 		}
+		// NEC-256: The chosen account can only take 1 slot if quantity > 1
+		firstSlotQuantity := 1
+		if item.Quantity == 1 {
+			firstSlotQuantity = 1
+		}
 		addedUsers := int64(0)
 		if !buyerAssigned {
 			addedUsers = 1
 		}
-		if usage.Rows+int64(item.Quantity) > int64(effectiveSharingLimit(*account)) ||
+		if usage.Rows+int64(firstSlotQuantity) > int64(effectiveSharingLimit(*account)) ||
 			usage.Users+addedUsers > int64(service.MaxSharingLimit) {
 			return service.ErrDeliveryAccountFull
 		}
+
+		// Assign first slot to the chosen account
 		if err := tx.Model(&domain.InventorySlot{}).
-			Where("order_item_id = ? AND status <> ?", item.ID, "released").
+			Where("id = ?", slots[0].ID).
 			Updates(map[string]any{"inventory_account_id": account.ID, "updated_at": now}).Error; err != nil {
-			return fmt.Errorf("assign delivery slots: %w", err)
+			return fmt.Errorf("assign first delivery slot: %w", err)
+		}
+
+		// If quantity > 1, find additional distinct accounts for remaining slots
+		if item.Quantity > 1 {
+			exclude := map[string]bool{account.ID: true}
+			additionalAccounts, err := s.findDistinctUnusedAccountsTx(tx, meta.ProductID, order.UserID, order.ID, item.ID, item.Quantity-1, now, exclude)
+			if err != nil {
+				return err
+			}
+			// Assign remaining slots to additional accounts
+			for i := 1; i < item.Quantity; i++ {
+				if i-1 >= len(additionalAccounts) {
+					break
+				}
+				if err := tx.Model(&domain.InventorySlot{}).
+					Where("id = ?", slots[i].ID).
+					Updates(map[string]any{"inventory_account_id": additionalAccounts[i-1], "updated_at": now}).Error; err != nil {
+					return fmt.Errorf("assign additional delivery slot %s: %w", slots[i].ID, err)
+				}
+			}
 		}
 		return nil
 	})
@@ -409,8 +510,9 @@ func (s *Store) AssignDeliveryAccount(ctx context.Context, orderID, deliveryID, 
 }
 
 // ReplaceDeliveryAccount releases expired (or complaint-approved) slots and
-// provisions fresh reserved slots on another account. The audit row is written
+// provisions fresh reserved slots on distinct accounts. The audit row is written
 // in the same transaction as the move; the caller sends the email afterwards.
+// NEC-256: qty N requires N distinct accounts for replacement as well.
 func (s *Store) ReplaceDeliveryAccount(ctx context.Context, orderID, deliveryID, accountID, reason string, complaintApproved bool, actorUserID string, now time.Time) (*domain.DeliveryReplacement, error) {
 	var replacement *domain.DeliveryReplacement
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -478,11 +580,13 @@ func (s *Store) ReplaceDeliveryAccount(ctx context.Context, orderID, deliveryID,
 		if err != nil {
 			return err
 		}
+		// NEC-256: The chosen account can only take 1 slot if quantity > 1
+		firstSlotQuantity := 1
 		addedUsers := int64(0)
 		if !buyerAssigned {
 			addedUsers = 1
 		}
-		if usage.Rows+int64(item.Quantity) > int64(effectiveSharingLimit(*account)) ||
+		if usage.Rows+int64(firstSlotQuantity) > int64(effectiveSharingLimit(*account)) ||
 			usage.Users+addedUsers > int64(service.MaxSharingLimit) {
 			return service.ErrDeliveryAccountFull
 		}
@@ -500,6 +604,25 @@ func (s *Store) ReplaceDeliveryAccount(ctx context.Context, orderID, deliveryID,
 		}
 
 		expiresAt := now.AddDate(0, 0, meta.DurationDays)
+
+		// NEC-256: Create new slots on distinct accounts
+		// First slot on the chosen account, remaining on additional distinct accounts
+		var newAccounts []string
+		if item.Quantity > 1 {
+			exclude := map[string]bool{account.ID: true}
+			// Also exclude old accounts to avoid reuse
+			for oldAccID := range oldAccountIDs {
+				exclude[oldAccID] = true
+			}
+			additionalAccounts, err := s.findDistinctUnusedAccountsTx(tx, meta.ProductID, order.UserID, order.ID, item.ID, item.Quantity-1, now, exclude)
+			if err != nil {
+				return err
+			}
+			newAccounts = append([]string{account.ID}, additionalAccounts...)
+		} else {
+			newAccounts = []string{account.ID}
+		}
+
 		newSlots := make([]domain.InventorySlot, 0, item.Quantity)
 		newSlotIDs := make(domain.StringArray, 0, item.Quantity)
 		for i := 0; i < item.Quantity; i++ {
@@ -508,8 +631,9 @@ func (s *Store) ReplaceDeliveryAccount(ctx context.Context, orderID, deliveryID,
 			reservedBy := order.UserID
 			orderItemID := item.ID
 			activatedAt := now
+			accID := newAccounts[i]
 			newSlots = append(newSlots, domain.InventorySlot{
-				ID: slotID, InventoryAccountID: account.ID, ProductPriceID: item.ProductPriceID,
+				ID: slotID, InventoryAccountID: accID, ProductPriceID: item.ProductPriceID,
 				Status: "reserved", ReservedBy: &reservedBy, OrderItemID: &orderItemID,
 				ActivatedAt: &activatedAt, AccessExpiresAt: &expiresAt,
 				CreatedAt: now, UpdatedAt: now,
@@ -685,8 +809,16 @@ func (s *Store) LoadDeliveryOptions(ctx context.Context, orderID string) ([]serv
 			if !buyerAssigned {
 				addedUsers = 1
 			}
+			// NEC-256: For qty > 1, each account can contribute at most 1 slot
 			canAssign := !usedByCustomer && int(usage.Rows)+item.Quantity <= limit &&
 				usage.Users+addedUsers <= int64(service.MaxSharingLimit)
+			// If qty > 1, admin must understand they're picking the FIRST account;
+			// additional accounts will be auto-selected.
+			if item.Quantity > 1 && assignedPerAccount[account.ID] == 0 {
+				// Show that this account can be the primary for a multi-account assignment
+				canAssign = !usedByCustomer && usage.Rows+1 <= int64(limit) &&
+					usage.Users+addedUsers <= int64(service.MaxSharingLimit)
+			}
 			options = append(options, service.DeliveryAccountOption{
 				InventoryAccountID: account.ID,
 				Label:              account.Label,
