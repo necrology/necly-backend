@@ -257,3 +257,14 @@ func TestCatalogService_GetProductPrice(t *testing.T) {
 	assert.Equal(t, id, price.ID)
 	repo.AssertExpectations(t)
 }
+
+func TestCatalogUserIDContext(t *testing.T) {
+	ctx := context.Background()
+	assert.Empty(t, CatalogUserIDFromContext(ctx))
+
+	// An empty id must not turn an anonymous request into a filtered one.
+	assert.Empty(t, CatalogUserIDFromContext(WithCatalogUserID(ctx, "")))
+
+	userID := uuid.NewString()
+	assert.Equal(t, userID, CatalogUserIDFromContext(WithCatalogUserID(ctx, userID)))
+}

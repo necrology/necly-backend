@@ -450,6 +450,11 @@ func (s *OrderDeliveryService) deliverOne(ctx context.Context, actor AdminActor,
 		s.fail(ctx, actor, order, delivery, reason, isRetry)
 		return
 	}
+	// NEC-256: Ensure we have distinct accounts matching the quantity
+	if len(accounts) != item.Quantity {
+		s.fail(ctx, actor, order, delivery, DeliveryErrorNoAlternativeAccount, isRetry)
+		return
+	}
 
 	var accessCode string
 	var accessCodeExpiresAt time.Time

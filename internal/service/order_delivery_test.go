@@ -248,7 +248,7 @@ func newDeliveryFixture(t *testing.T, verified bool, credential string) *deliver
 			DurationDays: 30,
 			Slots: []DeliverySlot{
 				{SlotID: uuid.NewString(), InventoryAccountID: accountID, AccountLabel: "Akun utama", AccountStatus: "active", EncryptedCredentials: sealed},
-				{SlotID: uuid.NewString(), InventoryAccountID: accountID, AccountLabel: "Akun utama", AccountStatus: "active", EncryptedCredentials: sealed},
+				{SlotID: uuid.NewString(), InventoryAccountID: uuid.NewString(), AccountLabel: "Akun cadangan", AccountStatus: "active", EncryptedCredentials: sealed},
 			},
 		}},
 	}

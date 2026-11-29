@@ -169,6 +169,13 @@ type CheckoutRepository interface {
 	// If idempotencyKey is non-empty, orders with that key are excluded from
 	// the check (to allow idempotent retries of the same checkout).
 	UserHasActiveOrderForProduct(ctx context.Context, userID, productID, idempotencyKey string) (bool, error)
+	// FindDistinctAvailableAccounts returns the number of distinct inventory
+	// accounts that have available slots for the given product price and have
+	// not been used by this customer for the same product.
+	FindDistinctAvailableAccounts(ctx context.Context, productPriceID, userID string, quantity int) (int64, error)
+	// ReserveDistinctSlots reserves slots from distinct inventory accounts for
+	// the given order item. Each account contributes at most one slot.
+	ReserveDistinctSlots(ctx context.Context, cmd CheckoutCommand, orderItem *domain.OrderItem, productPriceID, userID string, quantity int, now, paymentDueAt time.Time) ([]domain.InventorySlot, error)
 }
 
 type CheckoutResult struct {
@@ -211,6 +218,19 @@ type QuantityExceedsStockError struct {
 
 func (e *QuantityExceedsStockError) Error() string {
 	return fmt.Sprintf("Stok tidak cukup untuk kuantitas yang diminta. Sisa stok: %d", e.Available)
+}
+
+// InsufficientDistinctAccountsError reports that the requested quantity
+// exceeds the number of distinct inventory accounts that have available
+// slots and have not been used by this customer for the same product.
+// This enforces the business rule: qty N requires N different accounts.
+type InsufficientDistinctAccountsError struct {
+	Available int64
+	Requested int64
+}
+
+func (e *InsufficientDistinctAccountsError) Error() string {
+	return fmt.Sprintf("Stok akun berbeda tidak mencukupi. Tersedia %d akun berbeda, Anda meminta %d", e.Available, e.Requested)
 }
 
 type CheckoutService struct {
@@ -303,20 +323,12 @@ func (s *CheckoutService) Checkout(ctx context.Context, input CheckoutInput) (*C
 		return nil, err
 	}
 
-	// The one-account-one-purchase-per-product rule must not break idempotency: a
-	// retry of the *same* checkout has to answer 200 with the stored order even
-	// though the buyer now legitimately owns that product. So the guard only runs
-	// when this owner/key pair has no stored checkout order yet, and it runs before
-	// BeginCheckout so a rejection never leaves a reservation holding stock.
-	progress, err := s.repo.GetCheckoutProgress(ctx, input.UserID, input.IdempotencyKey)
-	if err != nil {
-		return nil, fmt.Errorf("check existing checkout: %w", err)
-	}
-	if progress == nil || progress.Order == nil {
-		if err := s.rejectRepeatProduct(ctx, input); err != nil {
-			return nil, err
-		}
-	}
+	// NEC-256: There is no longer a blanket "one purchase per product" guard.
+	// A customer may buy the same product again, but every unit must come from a
+	// different inventory account than any account they already hold. The
+	// repository enforces that rule atomically while reserving slots, so an
+	// insufficient supply of distinct accounts fails before any mutation and a
+	// valid repeat checkout succeeds with the unused account.
 
 	// PostgreSQL stores timestamptz at microsecond precision. Truncating before
 	// the first response makes the in-memory 201 body byte-identical to the
@@ -344,39 +356,6 @@ func (s *CheckoutService) Checkout(ctx context.Context, input CheckoutInput) (*C
 		return s.waitForProgress(ctx, input.UserID, input.IdempotencyKey, channel)
 	}
 	return s.completeReservation(ctx, reservation, now, false, channel)
-}
-
-// rejectRepeatProduct enforces "one Necly account = one purchase per product".
-// It checks for any active order (processing, shipped, delivered, completed)
-// for the same product. Quantity > 1 is allowed (for multiple accounts) as
-// long as stock permits. Cancelled/refunded/expired orders do NOT block a
-// new checkout (per baris 136).
-func (s *CheckoutService) rejectRepeatProduct(ctx context.Context, input CheckoutInput) error {
-	priceIDs := make([]string, 0, len(input.Items))
-	for _, item := range input.Items {
-		priceIDs = append(priceIDs, item.ProductPriceID)
-	}
-	productIDMap, err := s.repo.GetProductIDsByPriceIDs(ctx, priceIDs)
-	if err != nil {
-		return fmt.Errorf("load product ids: %w", err)
-	}
-	// Check each product once: only reject if user already has an active order.
-	// Quantity > 1 is allowed (for multiple accounts) as long as stock permits.
-	// Exclude orders from the same idempotency key to allow retries.
-	for _, item := range input.Items {
-		pid, ok := productIDMap[item.ProductPriceID]
-		if !ok || pid == "" {
-			continue
-		}
-		hasActive, err := s.repo.UserHasActiveOrderForProduct(ctx, input.UserID, pid, input.IdempotencyKey)
-		if err != nil {
-			return fmt.Errorf("check existing subscription: %w", err)
-		}
-		if hasActive {
-			return ErrProductAlreadySubscribed
-		}
-	}
-	return nil
 }
 
 func (s *CheckoutService) completeReservation(ctx context.Context, reservation *CheckoutReservation, now time.Time, alreadyClaimed bool, channel string) (*CheckoutResult, error) {

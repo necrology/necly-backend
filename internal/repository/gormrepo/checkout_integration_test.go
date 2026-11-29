@@ -31,6 +31,8 @@ type checkoutFixture struct {
 	price     string
 	priceB    string
 	voucherID string
+	accountA  string
+	accountB  string
 }
 
 func newCheckoutFixture(t *testing.T) *checkoutFixture {
@@ -87,6 +89,7 @@ func newCheckoutFixture(t *testing.T) *checkoutFixture {
 	if err := db.Create(&account).Error; err != nil {
 		t.Fatalf("seed inventory account: %v", err)
 	}
+	fixture.accountA = account.ID
 	for index := 0; index < 2; index++ {
 		slot := domain.InventorySlot{ID: uuid.NewString(), InventoryAccountID: account.ID, ProductPriceID: fixture.price, Status: "available", CreatedAt: now, UpdatedAt: now}
 		if err := db.Create(&slot).Error; err != nil {
@@ -106,6 +109,32 @@ func newCheckoutFixture(t *testing.T) *checkoutFixture {
 		t.Fatalf("seed voucher: %v", err)
 	}
 	return fixture
+}
+
+// addDistinctSlot adds a second inventory account with one available slot for
+// fixture.price. NEC-256 requires qty 2 to come from two different accounts,
+// while the base fixture intentionally keeps both slots on one account so the
+// "one account, many empty slots" regression stays covered.
+func (fixture *checkoutFixture) addDistinctSlot(t *testing.T) {
+	t.Helper()
+	now := time.Now().UTC()
+	account := domain.InventoryAccount{
+		ID: uuid.NewString(), ProductID: fixture.product,
+		EncryptedCredentials: []byte("fixture-distinct"), Status: "active",
+		SharingLimit: 3, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := fixture.db.Create(&account).Error; err != nil {
+		t.Fatalf("seed distinct inventory account: %v", err)
+	}
+	fixture.accountB = account.ID
+	slot := domain.InventorySlot{
+		ID: uuid.NewString(), InventoryAccountID: account.ID,
+		ProductPriceID: fixture.price, Status: "available",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := fixture.db.Create(&slot).Error; err != nil {
+		t.Fatalf("seed distinct slot: %v", err)
+	}
 }
 
 type stubProvider struct {
@@ -423,6 +452,7 @@ func TestOutOfStockFailsAtomically(t *testing.T) {
 // The 1-account-1x rule only blocks when the user already has an active order.
 func TestCheckoutAllowsQuantityGreaterThanOneWhenStockPermits(t *testing.T) {
 	fixture := newCheckoutFixture(t)
+	fixture.addDistinctSlot(t)
 	provider := &stubProvider{}
 	svc := fixture.service(provider)
 	// Stock is 2 for fixture.price (see newCheckoutFixture).
@@ -816,6 +846,7 @@ func TestCheckoutQuantityExceedsStockRejected(t *testing.T) {
 // product with qty>1 as long as stock permits (NEC-254, baris 136).
 func TestCheckoutAfterCancelledOrderAllowsNewCheckout(t *testing.T) {
 	fixture := newCheckoutFixture(t)
+	fixture.addDistinctSlot(t)
 	provider := &stubProvider{}
 	svc := fixture.service(provider)
 
@@ -872,6 +903,7 @@ func TestCheckoutAfterCancelledOrderAllowsNewCheckout(t *testing.T) {
 // (NEC-254).
 func TestCheckoutIdempotentRetryWithQuantityTwo(t *testing.T) {
 	fixture := newCheckoutFixture(t)
+	fixture.addDistinctSlot(t)
 	provider := &stubProvider{}
 	svc := fixture.service(provider)
 	// Stock is 2 for fixture.price.

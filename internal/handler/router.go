@@ -929,9 +929,29 @@ func (r *Router) getCategory(c *fiber.Ctx) error {
 	return c.JSON(cat)
 }
 
+// optionalCatalogUserID lets a signed-in storefront receive a per-customer
+// max_distinct_accounts count without making the public catalog authenticated.
+// A missing, malformed or expired access token is treated as anonymous: the
+// response still carries the unfiltered distinct-account count.
+func (r *Router) optionalCatalogUserID(c *fiber.Ctx) string {
+	if r.tokens == nil {
+		return ""
+	}
+	parts := strings.SplitN(c.Get("Authorization"), " ", 2)
+	if len(parts) != 2 || parts[0] != "Bearer" || parts[1] == "" {
+		return ""
+	}
+	claims, err := r.tokens.ParseAccess(parts[1])
+	if err != nil {
+		return ""
+	}
+	return claims.Subject
+}
+
 func (r *Router) listProducts(c *fiber.Ctx) error {
 	ctx, cancel := context.WithTimeout(c.Context(), 3*time.Second)
 	defer cancel()
+	ctx = service.WithCatalogUserID(ctx, r.optionalCatalogUserID(c))
 
 	minPrice, err := parseNonNegativeInt64(c.Query("min_price"))
 	if err != nil {
@@ -974,6 +994,7 @@ func (r *Router) getProduct(c *fiber.Ctx) error {
 	id := c.Params("id")
 	ctx, cancel := context.WithTimeout(c.Context(), 3*time.Second)
 	defer cancel()
+	ctx = service.WithCatalogUserID(ctx, r.optionalCatalogUserID(c))
 
 	// First try as UUID, then as slug
 	product, err := r.catalogSvc.GetProductWithStock(ctx, id)
@@ -1174,6 +1195,7 @@ func (r *Router) checkout(c *fiber.Ctx) error {
 }
 
 func writeCheckoutError(c *fiber.Ctx, err error) error {
+	var distinctErr *service.InsufficientDistinctAccountsError
 	var priceChanged *service.PriceChangedError
 	var qtyExceeds *service.QuantityExceedsStockError
 	switch {
@@ -1197,6 +1219,11 @@ func writeCheckoutError(c *fiber.Ctx, err error) error {
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
 			"error": qtyExceeds.Error(), "code": "out_of_stock",
 			"available": qtyExceeds.Available, "requested": qtyExceeds.Requested,
+		})
+	case errors.As(err, &distinctErr):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"error": distinctErr.Error(), "code": "insufficient_distinct_accounts",
+			"available_accounts": distinctErr.Available, "requested": distinctErr.Requested,
 		})
 	case errors.Is(err, service.ErrOutOfStock):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
