@@ -346,36 +346,23 @@ func (s *CheckoutService) rejectRepeatProduct(ctx context.Context, input Checkou
 	if err != nil {
 		return fmt.Errorf("load product ids: %w", err)
 	}
-	// The map is keyed by price id, so the same product can appear twice when it
-	// has several price rows (different durations). De-duplicate before querying.
-	checked := make(map[string]struct{}, len(productIDMap))
-	for _, productID := range productIDMap {
-		if productID == "" {
-			continue
+	// Collect max quantity per product (handles multiple price IDs for same product).
+	maxQtyPerProduct := make(map[string]int, len(productIDMap))
+	for _, item := range input.Items {
+		if pid, ok := productIDMap[item.ProductPriceID]; ok && pid != "" {
+			if item.Quantity > maxQtyPerProduct[pid] {
+				maxQtyPerProduct[pid] = item.Quantity
+			}
 		}
-		if _, done := checked[productID]; done {
-			continue
-		}
-		checked[productID] = struct{}{}
-		// Check if user already has an active order for this product
+	}
+	// Check each product once: active order + quantity > 1.
+	for productID, maxQty := range maxQtyPerProduct {
 		hasActive, err := s.repo.UserHasActiveOrderForProduct(ctx, input.UserID, productID)
 		if err != nil {
 			return fmt.Errorf("check existing subscription: %w", err)
 		}
-		if hasActive {
+		if hasActive || maxQty > 1 {
 			return ErrProductAlreadySubscribed
-		}
-		// Reject quantity > 1 for products with 1-account-1x rule
-		for _, item := range input.Items {
-			if item.ProductPriceID != "" {
-				// We need to map this price ID to the product ID
-				// Since we already have productIDMap, we can check
-				if pid, ok := productIDMap[item.ProductPriceID]; ok && pid == productID {
-					if item.Quantity > 1 {
-						return ErrProductAlreadySubscribed
-					}
-				}
-			}
 		}
 	}
 	return nil

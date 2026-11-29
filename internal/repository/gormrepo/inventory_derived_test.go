@@ -30,9 +30,9 @@ func TestApplyAccountDerivedAggregatesAssignedUsersAndReviewFlag(t *testing.T) {
 	}
 	// New formula: used = total - available = 4 - 2 = 2
 	// effectiveLimit = min(5, 5) = 5
-	// remaining = min(available=2, effectiveLimit - used = 5 - 2 = 3) = 2
-	if account.RemainingSlots != 2 {
-		t.Fatalf("remaining_slots = %d, want 2", account.RemainingSlots)
+	// remaining = effectiveLimit - used = 5 - 2 = 3 (capacity headroom, NOT capped at available)
+	if account.RemainingSlots != 3 {
+		t.Fatalf("remaining_slots = %d, want 3", account.RemainingSlots)
 	}
 	if account.DaysRemaining == nil || *account.DaysRemaining != 3 {
 		t.Fatalf("days_remaining = %v, want 3", account.DaysRemaining)
@@ -56,7 +56,7 @@ func TestApplyAccountDerivedFlagsLegacyLimitAboveFive(t *testing.T) {
 	}
 	// New formula: used = total - available = 6 - 1 = 5
 	// effectiveLimit = min(10, 5) = 5
-	// remaining = min(available=1, effectiveLimit - used = 5 - 5 = 0) = 0
+	// remaining = effectiveLimit - used = 5 - 5 = 0 (capacity headroom)
 	if account.RemainingSlots != 0 {
 		t.Fatalf("remaining_slots = %d, want 0", account.RemainingSlots)
 	}

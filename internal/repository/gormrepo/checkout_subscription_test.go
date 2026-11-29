@@ -380,16 +380,21 @@ func TestCheckoutPendingDeliveryNotCountedAsSubscribed_baris133(t *testing.T) {
 	}).Error; err != nil {
 		t.Fatalf("create pending delivery: %v", err)
 	}
-	// Second checkout for same product - should succeed because delivery is not 'sent'
+	// Second checkout for same product - should FAIL because order is in pending_payment status
+	// (pending_payment is now considered active per 1-account-1x rule update)
 	_, err = svc.Checkout(context.Background(), service.CheckoutInput{
 		UserID: userID, IdempotencyKey: "checkout-pending-2",
 		Items: []service.CheckoutItemInput{{ProductPriceID: priceID, Quantity: 1}},
 	})
-	if err != nil {
-		t.Fatalf("second checkout with pending delivery: %v", err)
+	if err == nil {
+		t.Fatal("second checkout should be blocked by active order check")
 	}
-	if provider.calls.Load() != 2 {
-		t.Fatalf("provider calls = %d, want 2", provider.calls.Load())
+	if !errors.Is(err, service.ErrProductAlreadySubscribed) {
+		t.Fatalf("second checkout error = %v, want ErrProductAlreadySubscribed", err)
+	}
+	// Provider should NOT be called for the blocked checkout
+	if provider.calls.Load() != 1 {
+		t.Fatalf("provider calls = %d, want 1", provider.calls.Load())
 	}
 }
 

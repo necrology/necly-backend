@@ -667,12 +667,11 @@ func (s *Store) LoadDeliveryOptions(ctx context.Context, orderID string) ([]serv
 				return nil, fmt.Errorf("count available slots: %w", err)
 			}
 			usedSlots := usage.Rows - available
+			// RemainingSlots = total capacity headroom under the sharing limit.
+			// effectiveLimit - usedSlots - assignedToCurrentItem (floored at 0, NOT capped at available).
 			remaining := int64(limit) - usedSlots - int64(assignedPerAccount[account.ID])
 			if remaining < 0 {
 				remaining = 0
-			}
-			if remaining > available {
-				remaining = available
 			}
 			buyerAssigned, err := accountUserAssignedTx(s.db.WithContext(ctx), account.ID, order.UserID, item.OrderItemID)
 			if err != nil {

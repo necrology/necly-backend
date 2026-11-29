@@ -210,8 +210,11 @@ func TestListAccountsReportsSlotCounters(t *testing.T) {
 	if found.TotalSlots != 3 || found.AvailableSlots != 2 || found.UsedSlots != 1 {
 		t.Fatalf("counters total=%d available=%d used=%d, want 3/2/1", found.TotalSlots, found.AvailableSlots, found.UsedSlots)
 	}
-	if found.RemainingSlots != 2 {
-		t.Fatalf("remaining = %d, want 2", found.RemainingSlots)
+	// New formula: used = total - available = 3 - 2 = 1
+	// effectiveLimit = min(5, 5) = 5
+	// remaining = effectiveLimit - used = 5 - 1 = 4 (capacity headroom)
+	if found.RemainingSlots != 4 {
+		t.Fatalf("remaining = %d, want 4", found.RemainingSlots)
 	}
 	if !found.Sellable {
 		t.Fatal("active non-expired account should be sellable")
@@ -328,8 +331,11 @@ func TestGetAccountReportsSlotCounters(t *testing.T) {
 	if found.TotalSlots != 3 || found.AvailableSlots != 2 || found.UsedSlots != 1 {
 		t.Fatalf("counters total=%d available=%d used=%d, want 3/2/1", found.TotalSlots, found.AvailableSlots, found.UsedSlots)
 	}
-	if found.RemainingSlots != 2 {
-		t.Fatalf("remaining = %d, want 2", found.RemainingSlots)
+	// New formula: used = total - available = 3 - 2 = 1
+	// effectiveLimit = min(5, 5) = 5
+	// remaining = effectiveLimit - used = 5 - 1 = 4 (capacity headroom)
+	if found.RemainingSlots != 4 {
+		t.Fatalf("remaining = %d, want 4", found.RemainingSlots)
 	}
 	if !found.Sellable {
 		t.Fatal("active non-expired account should be sellable")
@@ -356,9 +362,9 @@ func TestCreateAccountReportsDerivedCounters(t *testing.T) {
 	}
 	// New formula: used = total - available = 0 - 0 = 0
 	// effectiveLimit = min(4, 5) = 4
-	// remaining = min(available=0, effectiveLimit - used = 4 - 0 = 4) = 0
-	if account.RemainingSlots != 0 {
-		t.Fatalf("remaining = %d, want 0", account.RemainingSlots)
+	// remaining = effectiveLimit - used = 4 - 0 = 4 (capacity headroom, NOT capped at available)
+	if account.RemainingSlots != 4 {
+		t.Fatalf("remaining = %d, want 4", account.RemainingSlots)
 	}
 	if !account.Sellable {
 		t.Fatal("new active account should be sellable")
@@ -392,9 +398,9 @@ func TestUpdateAccountGuardsSharingLimitUnderLock(t *testing.T) {
 	}
 	// New formula: used = total - available = 3 - 3 = 0
 	// effectiveLimit = min(4, 5) = 4
-	// remaining = min(available=3, effectiveLimit - used = 4 - 0 = 4) = 3
-	if account.TotalSlots != 3 || account.RemainingSlots != 3 {
-		t.Fatalf("derived after update = total %d remaining %d, want 3/3", account.TotalSlots, account.RemainingSlots)
+	// remaining = effectiveLimit - used = 4 - 0 = 4 (capacity headroom)
+	if account.TotalSlots != 3 || account.RemainingSlots != 4 {
+		t.Fatalf("derived after update = total %d remaining %d, want 3/4", account.TotalSlots, account.RemainingSlots)
 	}
 }
 

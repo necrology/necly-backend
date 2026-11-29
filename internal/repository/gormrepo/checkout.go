@@ -489,8 +489,10 @@ func (s *Store) CancelAndRelease(ctx context.Context, orderID string, now time.T
 // active subscription. Only these statuses block a new checkout for the same
 // product. This mirrors accessRevocationApprovedOrderStatus in
 // access_revocation.go to keep the definition of "active" consistent.
+// Includes pending_payment and paid to enforce 1-account-1x rule across the
+// entire order lifecycle. Cancelled/expired do NOT block (baris 136).
 var activeOrderStatusForSubscription = []domain.OrderStatus{
-	domain.OrderProcessing, domain.OrderShipped, domain.OrderDelivered, domain.OrderCompleted,
+	domain.OrderPending, domain.OrderPaid, domain.OrderProcessing, domain.OrderShipped, domain.OrderDelivered, domain.OrderCompleted,
 }
 
 // UserHasSentDeliveryForProduct checks if the user already has a delivery

@@ -113,9 +113,11 @@ func applyAccountDerived(account *domain.InventoryAccount, total, available, ass
 	account.UsedSlots = account.TotalSlots - account.AvailableSlots
 	account.UsedUsers = int(assigned)
 	account.AssignedUsers = account.UsedUsers
-	// RemainingSlots = kapasitas tersisa yang benar-benar dapat dijual.
-	// Kapasitas efektif = min(sharing_limit, MaxSharingLimit). Pemakaian = slot yang TIDAK available.
-	// Sisa kapasitas = kapasitas_efektif - used, tapi tidak bisa melebihi available.
+	// RemainingSlots = total capacity headroom under the sharing limit.
+	// This represents "how many more slots can be sold/assigned in total"
+	// (currently available + creatable to reach the limit).
+	// effectiveLimit = min(sharing_limit, MaxSharingLimit). Used = slots not available.
+	// RemainingSlots = effectiveLimit - used (floored at 0, NOT capped at available).
 	used := total - available
 	effectiveLimit := account.SharingLimit
 	if effectiveLimit > service.MaxSharingLimit {
@@ -127,9 +129,6 @@ func applyAccountDerived(account *domain.InventoryAccount, total, available, ass
 	remaining := int64(effectiveLimit) - used
 	if remaining < 0 {
 		remaining = 0
-	}
-	if remaining > available {
-		remaining = available
 	}
 	account.RemainingSlots = int(remaining)
 	account.Sellable = account.Status == "active" && (account.ExpiresAt == nil || account.ExpiresAt.After(now))
