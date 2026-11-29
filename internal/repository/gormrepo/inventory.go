@@ -113,11 +113,25 @@ func applyAccountDerived(account *domain.InventoryAccount, total, available, ass
 	account.UsedSlots = account.TotalSlots - account.AvailableSlots
 	account.UsedUsers = int(assigned)
 	account.AssignedUsers = account.UsedUsers
-	if account.SharingLimit > account.TotalSlots {
-		account.RemainingSlots = account.SharingLimit - account.TotalSlots
-	} else {
-		account.RemainingSlots = 0
+	// RemainingSlots = kapasitas tersisa yang benar-benar dapat dijual.
+	// Kapasitas efektif = min(sharing_limit, MaxSharingLimit). Pemakaian = slot yang TIDAK available.
+	// Sisa kapasitas = kapasitas_efektif - used, tapi tidak bisa melebihi available.
+	used := total - available
+	effectiveLimit := account.SharingLimit
+	if effectiveLimit > service.MaxSharingLimit {
+		effectiveLimit = service.MaxSharingLimit
 	}
+	if effectiveLimit < 1 {
+		effectiveLimit = 1
+	}
+	remaining := int64(effectiveLimit) - used
+	if remaining < 0 {
+		remaining = 0
+	}
+	if remaining > available {
+		remaining = available
+	}
+	account.RemainingSlots = int(remaining)
 	account.Sellable = account.Status == "active" && (account.ExpiresAt == nil || account.ExpiresAt.After(now))
 	account.NeedsReview = account.SharingLimit > service.MaxSharingLimit || account.TotalSlots > service.MaxSharingLimit
 	account.OTPConfigured = len(account.OTPSecretEncrypted) > 0

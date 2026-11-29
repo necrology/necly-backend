@@ -354,8 +354,11 @@ func TestCreateAccountReportsDerivedCounters(t *testing.T) {
 	if account.TotalSlots != 0 || account.AvailableSlots != 0 || account.UsedSlots != 0 {
 		t.Fatalf("new account counters = %d/%d/%d, want 0/0/0", account.TotalSlots, account.AvailableSlots, account.UsedSlots)
 	}
-	if account.RemainingSlots != 4 {
-		t.Fatalf("remaining = %d, want 4", account.RemainingSlots)
+	// New formula: used = total - available = 0 - 0 = 0
+	// effectiveLimit = min(4, 5) = 4
+	// remaining = min(available=0, effectiveLimit - used = 4 - 0 = 4) = 0
+	if account.RemainingSlots != 0 {
+		t.Fatalf("remaining = %d, want 0", account.RemainingSlots)
 	}
 	if !account.Sellable {
 		t.Fatal("new active account should be sellable")
@@ -387,8 +390,11 @@ func TestUpdateAccountGuardsSharingLimitUnderLock(t *testing.T) {
 	if err := fixture.store.UpdateAccount(ctx, account); err != nil {
 		t.Fatalf("raise limit: %v", err)
 	}
-	if account.TotalSlots != 3 || account.RemainingSlots != 1 {
-		t.Fatalf("derived after update = total %d remaining %d, want 3/1", account.TotalSlots, account.RemainingSlots)
+	// New formula: used = total - available = 3 - 3 = 0
+	// effectiveLimit = min(4, 5) = 4
+	// remaining = min(available=3, effectiveLimit - used = 4 - 0 = 4) = 3
+	if account.TotalSlots != 3 || account.RemainingSlots != 3 {
+		t.Fatalf("derived after update = total %d remaining %d, want 3/3", account.TotalSlots, account.RemainingSlots)
 	}
 }
 
