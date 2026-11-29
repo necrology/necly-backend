@@ -166,7 +166,9 @@ type CheckoutRepository interface {
 	// active order (processing, shipped, delivered, completed) for the given
 	// product. This enforces the 1-account-1x rule across the entire order
 	// lifecycle, not just after delivery is sent.
-	UserHasActiveOrderForProduct(ctx context.Context, userID, productID string) (bool, error)
+	// If idempotencyKey is non-empty, orders with that key are excluded from
+	// the check (to allow idempotent retries of the same checkout).
+	UserHasActiveOrderForProduct(ctx context.Context, userID, productID, idempotencyKey string) (bool, error)
 }
 
 type CheckoutResult struct {
@@ -356,8 +358,9 @@ func (s *CheckoutService) rejectRepeatProduct(ctx context.Context, input Checkou
 		}
 	}
 	// Check each product once: active order + quantity > 1.
+	// Exclude orders from the same idempotency key to allow retries.
 	for productID, maxQty := range maxQtyPerProduct {
-		hasActive, err := s.repo.UserHasActiveOrderForProduct(ctx, input.UserID, productID)
+		hasActive, err := s.repo.UserHasActiveOrderForProduct(ctx, input.UserID, productID, input.IdempotencyKey)
 		if err != nil {
 			return fmt.Errorf("check existing subscription: %w", err)
 		}

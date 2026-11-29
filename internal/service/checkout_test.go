@@ -116,7 +116,7 @@ func (r *atomicStockRepository) UserHasSentDeliveryForProduct(_ context.Context,
 	return false, nil
 }
 
-func (r *atomicStockRepository) UserHasActiveOrderForProduct(_ context.Context, _, _ string) (bool, error) {
+func (r *atomicStockRepository) UserHasActiveOrderForProduct(_ context.Context, _, _, _ string) (bool, error) {
 	return false, nil
 }
 
@@ -135,7 +135,7 @@ func (r *subscribedRepository) UserHasSentDeliveryForProduct(_ context.Context, 
 	return r.subscribed && productID == "product-price-1", nil
 }
 
-func (r *subscribedRepository) UserHasActiveOrderForProduct(_ context.Context, _ string, productID string) (bool, error) {
+func (r *subscribedRepository) UserHasActiveOrderForProduct(_ context.Context, _, productID, _ string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.subscribed && productID == "product-price-1", nil
@@ -240,7 +240,7 @@ func (r *mixedCartRepository) UserHasSentDeliveryForProduct(_ context.Context, _
 	return productID == "product-price-owned", nil
 }
 
-func (r *mixedCartRepository) UserHasActiveOrderForProduct(_ context.Context, _ string, productID string) (bool, error) {
+func (r *mixedCartRepository) UserHasActiveOrderForProduct(_ context.Context, _, productID, _ string) (bool, error) {
 	return productID == "product-price-owned", nil
 }
 
@@ -356,7 +356,7 @@ func (r *leaseRecoveryRepository) UserHasSentDeliveryForProduct(_ context.Contex
 	return false, nil
 }
 
-func (r *leaseRecoveryRepository) UserHasActiveOrderForProduct(_ context.Context, _, _ string) (bool, error) {
+func (r *leaseRecoveryRepository) UserHasActiveOrderForProduct(_ context.Context, _, _, _ string) (bool, error) {
 	return false, nil
 }
 

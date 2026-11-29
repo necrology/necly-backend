@@ -71,7 +71,7 @@ func (r *checkoutHTTPRepository) UserHasSentDeliveryForProduct(_ context.Context
 	return false, nil
 }
 
-func (r *checkoutHTTPRepository) UserHasActiveOrderForProduct(_ context.Context, _, _ string) (bool, error) {
+func (r *checkoutHTTPRepository) UserHasActiveOrderForProduct(_ context.Context, _, _, _ string) (bool, error) {
 	return false, nil
 }
 
