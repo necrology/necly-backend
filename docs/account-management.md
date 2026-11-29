@@ -201,15 +201,19 @@ Response:
 - Hanya akun `active`, belum kedaluwarsa, dan milik produk item yang muncul.
 - `remaining_slots` memakai `min(sharing_limit, 5)` dan tidak menghitung slot
   berstatus `released`.
-- `used_users` adalah jumlah pengguna unik; `used_slots` adalah jumlah baris
-  slot. Pembelian ulang oleh pengguna yang sama menambah `used_slots` tetapi
-  tidak menambah `used_users`. `assigned_users` tetap dikirim sebagai alias
-  kompatibilitas.
-- Batas keras lima pengguna unik dan lima baris slot ditegakkan pada pemilihan
-  manual, pemilihan otomatis, dan persiapan pengiriman. Akun legacy dengan
-  data di atas lima pengguna tidak dapat menerima assignment baru.
-- `can_assign=false` bila akun penuh, sudah dipakai pembeli, atau item quantity
-  melebihi kapasitas akun.
+- `used_users` adalah jumlah pengguna unik; `used_slots` adalah jumlah seat
+  yang benar-benar terisi (baris non-`available`), termasuk slot milik item ini.
+  Baris `available` yang masih kosong tidak dihitung. Pembelian ulang oleh
+  pengguna yang sama menambah `used_slots` tetapi tidak menambah `used_users`.
+  `assigned_users` tetap dikirim sebagai alias kompatibilitas.
+- Batas keras lima pengguna unik dan lima seat terpakai ditegakkan pada
+  pemilihan manual, pemilihan otomatis, dan persiapan pengiriman. Akun legacy
+  dengan data di atas lima pengguna tidak dapat menerima assignment baru.
+- `can_assign=false` bila akun sudah dipakai pembeli, seat terpakai mencapai
+  `min(sharing_limit, 5)`, atau tidak ada seat baru yang bisa ditempatkan.
+  `assigned_to_item=true` tidak menonaktifkan akun: memilih akun yang sudah
+  dipakai item ini bersifat idempoten. Untuk item qty>1, akun pilihan hanya
+  menerima satu seat pertama; seat sisanya dialokasikan ke akun berbeda.
 
 ### Pilih akun sebelum kirim
 
