@@ -30,7 +30,7 @@ update mengembalikan field turunan berikut:
 | `used_users` | jumlah **pengguna unik** aktif yang memiliki slot pada akun; pembeli yang sama tidak menambah hitungan ini |
 | `assigned_users` | nama lama untuk `used_users`, dipertahankan untuk klien dashboard lama |
 | `total_slots` / `available_slots` / `used_slots` | kapasitas dari baris `inventory_slots`; `used_slots` menghitung baris, bukan pengguna unik |
-| `remaining_slots` | sisa kapasitas terhadap `sharing_limit` (tidak pernah negatif) |
+| `remaining_slots` | field lama: kapasitas total terhadap `sharing_limit`, yaitu slot siap jual **ditambah** kuota pembuatan (tidak pernah negatif). Jangan dipakai sebagai stok yang bisa dijual |
 | `days_remaining` | sisa hari sampai `expires_at`; `null` berarti tanpa batas, `0` berarti sudah kedaluwarsa |
 | `otp_configured` | apakah secret TOTP tersimpan |
 | `account_email` | email login akun langganan (read-only, boleh kosong pada akun lama) |
@@ -38,7 +38,11 @@ update mengembalikan field turunan berikut:
 | `otp_inbox_configured` | apakah ada mailbox yang bisa dibaca untuk akun ini |
 | `otp_inbox_source` | `direct` bila app password akun tersimpan, `central` bila hanya mailbox pusat `OTP_IMAP_*`, `none` bila keduanya tidak tersedia |
 | `needs_review` | akun lama di atas limit lima pengguna |
-| `sellable` | status aktif dan belum kedaluwarsa |
+| `sellable_slots` | jumlah baris `inventory_slots` berstatus `available`; ini stok yang benar-benar bisa dipesan |
+| `creatable_slots` | sisa kuota membuat baris slot baru sampai `sharing_limit` efektif (maksimal 5) |
+| `can_create_slots` | `true` bila `creatable_slots > 0` |
+| `has_slots` | `false` bila akun belum memiliki baris `inventory_slots`; akun seperti ini tidak bisa melayani order meskipun `sharing_limit`-nya besar |
+| `sellable` | status akun aktif dan belum kedaluwarsa; **tidak** menjamin ada slot siap jual — periksa `sellable_slots`/`has_slots` |
 
 `encrypted_credentials`, `otp_secret_encrypted`, `mailbox_app_password_encrypted`,
 `account_password`, dan `mailbox_app_password` tidak pernah muncul di JSON.
@@ -58,6 +62,27 @@ update mengembalikan field turunan berikut:
   "otp_secret": "JBSWY3DPEHPK3PXP"
 }
 ```
+
+Untuk langsung membuat stok yang bisa dijual, kirim juga:
+
+```json
+{
+  "initial_slots": 2,
+  "product_price_id": "uuid-harga"
+}
+```
+
+- `initial_slots` opsional (0 berarti tidak membuat slot). Nilainya harus
+  antara 0 dan 5 serta tidak boleh melebihi `sharing_limit` akun;
+  pelanggaran menjawab `400 invalid_input` atau `409 sharing_limit_exceeded`.
+- `product_price_id` opsional. Bila kosong, harga aktif pertama untuk produk
+  yang sama dipakai. Harga harus aktif dan milik produk yang sama, jika tidak
+  jawabannya `404`/`422`.
+- Akun dan slot awal dibuat dalam satu transaksi, sehingga tidak ada akun
+  "setengah jadi" tanpa slot bila pembuatan slot gagal.
+- Tanpa `initial_slots`, akun baru tetap dibuat tetapi `has_slots=false`,
+  `sellable_slots=0`, dan `creatable_slots` menunjukkan kuota yang belum
+  dibuat. Operator harus memanggil endpoint slot sebelum akun bisa dijual.
 
 - `account_email` + `account_password` adalah field login terpisah. Keduanya
   disimpan sebagai JSON terenkripsi yang sudah dipahami alur pengiriman akun.
@@ -86,6 +111,10 @@ update mengembalikan field turunan berikut:
 - `otp_secret: ""` menghapus secret TOTP. `mailbox_app_password: ""` menghapus
   app password mailbox.
 - `sharing_limit` di atas 5 ditolak `400 invalid_input`.
+- `remaining_slots` sengaja dipertahankan agar klien lama tidak rusak. Pada
+  akun dengan 5 slot siap jual, nilai ini tetap 5 walaupun tidak ada kuota
+  pembuatan; gunakan `creatable_slots` untuk menampilkan "kuota belum dibuat".
+
 
 Akun lama yang belum punya `account_email` diisi otomatis di memori saat
 respons admin dibaca, dengan best effort menyimpan hasilnya ke kolom. Bila satu

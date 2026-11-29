@@ -2540,6 +2540,15 @@ func (r *Router) adminCreateInventoryAccount(c *fiber.Ctx) error {
 		if errors.Is(err, service.ErrNotFound) {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Produk tidak ditemukan"})
 		}
+		if errors.Is(err, service.ErrSharingLimitExceeded) {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error(), "code": "sharing_limit_exceeded"})
+		}
+		if errors.Is(err, service.ErrInventoryAccountNeedsReview) || errors.Is(err, service.ErrInventoryAccountUnavailable) {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error()})
+		}
+		if errors.Is(err, service.ErrInventoryAccountMismatch) {
+			return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{"error": err.Error(), "code": "inventory_account_mismatch"})
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Gagal menambahkan akun inventaris"})
 	}
 

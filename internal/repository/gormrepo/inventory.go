@@ -113,24 +113,9 @@ func applyAccountDerived(account *domain.InventoryAccount, total, available, ass
 	account.UsedSlots = account.TotalSlots - account.AvailableSlots
 	account.UsedUsers = int(assigned)
 	account.AssignedUsers = account.UsedUsers
-	// RemainingSlots = total capacity headroom under the sharing limit.
-	// This represents "how many more slots can be sold/assigned in total"
-	// (currently available + creatable to reach the limit).
-	// effectiveLimit = min(sharing_limit, MaxSharingLimit). Used = slots not available.
-	// RemainingSlots = effectiveLimit - used (floored at 0, NOT capped at available).
-	used := total - available
-	effectiveLimit := account.SharingLimit
-	if effectiveLimit > service.MaxSharingLimit {
-		effectiveLimit = service.MaxSharingLimit
-	}
-	if effectiveLimit < 1 {
-		effectiveLimit = 1
-	}
-	remaining := int64(effectiveLimit) - used
-	if remaining < 0 {
-		remaining = 0
-	}
-	account.RemainingSlots = int(remaining)
+	// Capacity fields are shared with the create response so every endpoint
+	// reports the same distinction between sellable stock and creation room.
+	service.ApplyAccountCapacityFields(account)
 	account.Sellable = account.Status == "active" && (account.ExpiresAt == nil || account.ExpiresAt.After(now))
 	account.NeedsReview = account.SharingLimit > service.MaxSharingLimit || account.TotalSlots > service.MaxSharingLimit
 	account.OTPConfigured = len(account.OTPSecretEncrypted) > 0
@@ -260,6 +245,71 @@ func (s *Store) CreateAccount(ctx context.Context, a *domain.InventoryAccount) e
 	// without another query while still matching the list endpoint shape.
 	applyAccountDerived(a, 0, 0, 0, a.CreatedAt)
 	return nil
+}
+
+// CreateAccountWithSlots creates the account and its first sellable slots in
+// one transaction. The alternative (CreateAccount + CreateSlotsForAccount)
+// could commit an account with no slots if the second call failed, which is
+// exactly the misleading state NEC-258 reports. Ownership, expiry and the
+// sharing limit are re-checked inside the transaction.
+func (s *Store) CreateAccountWithSlots(ctx context.Context, a *domain.InventoryAccount, productPriceID string, slots []domain.InventorySlot) error {
+	if len(slots) == 0 {
+		return s.CreateAccount(ctx, a)
+	}
+	if _, err := uuid.Parse(productPriceID); err != nil {
+		return service.ErrNotFound
+	}
+	now := s.nowUTC()
+	a.ID = uuid.NewString()
+	a.CreatedAt = now
+	a.UpdatedAt = now
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Only an active price can be sold; the price must belong to the same
+		// product as the new account or checkout would never match both rows.
+		var price domain.ProductPrice
+		if err := tx.Where("id = ? AND product_id = ? AND active = ?", productPriceID, a.ProductID, true).
+			First(&price).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return service.ErrNotFound
+			}
+			return fmt.Errorf("load product price: %w", err)
+		}
+		if a.SharingLimit > service.MaxSharingLimit {
+			return service.ErrInventoryAccountNeedsReview
+		}
+		if len(slots) > a.SharingLimit {
+			return service.ErrSharingLimitExceeded
+		}
+		if !accountSellable(*a, now) {
+			return service.ErrInventoryAccountUnavailable
+		}
+		if err := tx.Create(a).Error; err != nil {
+			return err
+		}
+		if err := insertSlots(tx, a.ID, slots, now); err != nil {
+			return err
+		}
+		applyAccountDerived(a, int64(len(slots)), int64(len(slots)), 0, now)
+		return nil
+	})
+}
+
+// FirstActivePriceID picks a deterministic active price for a product. It is
+// used when an administrator creates an account with initial slots but does
+// not name a price explicitly.
+func (s *Store) FirstActivePriceID(ctx context.Context, productID string) (string, error) {
+	if _, err := uuid.Parse(productID); err != nil {
+		return "", service.ErrNotFound
+	}
+	var price domain.ProductPrice
+	if err := s.db.WithContext(ctx).Where("product_id = ? AND active = ?", productID, true).
+		Order("created_at ASC, id ASC").First(&price).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", service.ErrNotFound
+		}
+		return "", fmt.Errorf("find active product price: %w", err)
+	}
+	return price.ID, nil
 }
 
 // UpdateAccount saves the account under a row lock and re-checks sharing_limit

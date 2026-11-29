@@ -17,6 +17,9 @@ type InventoryRepository interface {
 	GetAccountWithCredentials(ctx context.Context, id string) (*domain.InventoryAccount, error)
 	GetAccountByProductID(ctx context.Context, productID string) (*domain.InventoryAccount, error)
 	CreateAccount(ctx context.Context, a *domain.InventoryAccount) error
+	// CreateAccountWithSlots atomically stores the account and its initial slot
+	// rows, re-checking price ownership and sharing_limit in the transaction.
+	CreateAccountWithSlots(ctx context.Context, a *domain.InventoryAccount, productPriceID string, slots []domain.InventorySlot) error
 	UpdateAccount(ctx context.Context, a *domain.InventoryAccount) error
 	DeleteAccount(ctx context.Context, id string) error
 	// ProductExists keeps a malformed or stale product id from surfacing as a
@@ -26,6 +29,9 @@ type InventoryRepository interface {
 	// Produk pemilik sebuah harga. Slot dicatat per harga sedangkan akun
 	// induknya per produk, jadi pemetaan ini dibutuhkan sebelum slot dibuat.
 	GetPriceProductID(ctx context.Context, priceID string) (string, error)
+	// FirstActivePriceID resolves the default price when an account is created
+	// with initial slots but no explicit product_price_id.
+	FirstActivePriceID(ctx context.Context, productID string) (string, error)
 	ListSlotAssignments(ctx context.Context, accountID, productPriceID, status string, page, perPage int) ([]domain.InventorySlotAssignment, int64, error)
 	GetSlot(ctx context.Context, id string) (*domain.InventorySlot, error)
 	// CreateSlotsForAccount re-checks ownership, availability and sharing_limit

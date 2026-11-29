@@ -89,6 +89,13 @@ type CreateInventoryAccountInput struct {
 	// OTPSecret is write-only. It is accepted on create/update but never part
 	// of a response; an empty value on update removes the stored secret.
 	OTPSecret *string `json:"otp_secret"`
+	// InitialSlots provisions sellable slot rows together with the account.
+	// Zero keeps the historical behaviour (an account with no sellable stock).
+	// It is capped by sharing_limit and MaxSharingLimit.
+	InitialSlots int `json:"initial_slots"`
+	// ProductPriceID is the price attached to every initial slot. When empty,
+	// the first active price of the product is used.
+	ProductPriceID string `json:"product_price_id"`
 }
 
 type UpdateInventoryAccountInput struct {
@@ -207,6 +214,9 @@ func (s *AdminInventoryService) CreateInventoryAccount(ctx context.Context, inpu
 		return nil, ErrNotFound
 	}
 
+	if input.InitialSlots < 0 || input.InitialSlots > MaxSharingLimit {
+		return nil, ErrInvalidInput
+	}
 	label, err := createInventoryLabel(input.Label)
 	if err != nil {
 		return nil, err
@@ -214,6 +224,9 @@ func (s *AdminInventoryService) CreateInventoryAccount(ctx context.Context, inpu
 	sharingLimit, err := normalizeSharingLimit(input.SharingLimit)
 	if err != nil {
 		return nil, err
+	}
+	if input.InitialSlots > sharingLimit {
+		return nil, ErrSharingLimitExceeded
 	}
 	accountEmail, encrypted, err := s.buildCreateCredential(input)
 	if err != nil {
@@ -234,6 +247,14 @@ func (s *AdminInventoryService) CreateInventoryAccount(ctx context.Context, inpu
 	}
 	if !exists {
 		return nil, ErrNotFound
+	}
+
+	priceID := ""
+	if input.InitialSlots > 0 {
+		priceID, err = s.resolveInitialSlotsPrice(ctx, input.ProductID, input.ProductPriceID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	now := time.Now().UTC()
@@ -257,11 +278,46 @@ func (s *AdminInventoryService) CreateInventoryAccount(ctx context.Context, inpu
 		UpdatedAt:                   now,
 	}
 
-	if err := s.repo.CreateAccount(ctx, account); err != nil {
+	if input.InitialSlots > 0 {
+		slots := make([]domain.InventorySlot, 0, input.InitialSlots)
+		for i := 0; i < input.InitialSlots; i++ {
+			slots = append(slots, domain.InventorySlot{ProductPriceID: priceID, Status: "available"})
+		}
+		if err := s.repo.CreateAccountWithSlots(ctx, account, priceID, slots); err != nil {
+			return nil, fmt.Errorf("create inventory account: %w", err)
+		}
+	} else if err := s.repo.CreateAccount(ctx, account); err != nil {
 		return nil, fmt.Errorf("create inventory account: %w", err)
 	}
+	// The create response must use the same capacity fields as list/get. The
+	// repository fills them, but set the counters here too so a repository
+	// implementation cannot make a fresh account look sellable by omission.
+	account.TotalSlots = input.InitialSlots
+	account.AvailableSlots = input.InitialSlots
+	account.UsedSlots = 0
 	s.presentAccount(account)
 	return account, nil
+}
+
+// resolveInitialSlotsPrice validates that initial slots point at an active
+// price of the same product. An explicit price that belongs elsewhere is a
+// client error, not an attempt to write a slot that checkout can never use.
+func (s *AdminInventoryService) resolveInitialSlotsPrice(ctx context.Context, productID, priceID string) (string, error) {
+	if priceID == "" {
+		resolved, err := s.repo.FirstActivePriceID(ctx, productID)
+		if err != nil {
+			return "", err
+		}
+		priceID = resolved
+	}
+	owner, err := s.repo.GetPriceProductID(ctx, priceID)
+	if err != nil {
+		return "", err
+	}
+	if owner != productID {
+		return "", ErrInventoryAccountMismatch
+	}
+	return priceID, nil
 }
 
 func (s *AdminInventoryService) UpdateInventoryAccount(ctx context.Context, id string, input UpdateInventoryAccountInput) (*domain.InventoryAccount, error) {
@@ -445,6 +501,7 @@ func (s *AdminInventoryService) ListSlots(ctx context.Context, accountID, produc
 // counters; this is the last line of defence so a handler cannot serialize a
 // ciphertext, and it recomputes time-dependent fields with the service clock.
 func (s *AdminInventoryService) presentAccount(account *domain.InventoryAccount) {
+	ApplyAccountCapacityFields(account)
 	if len(account.OTPSecretEncrypted) > 0 {
 		account.OTPConfigured = true
 	}

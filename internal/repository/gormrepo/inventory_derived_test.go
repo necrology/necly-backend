@@ -34,6 +34,10 @@ func TestApplyAccountDerivedAggregatesAssignedUsersAndReviewFlag(t *testing.T) {
 	if account.RemainingSlots != 3 {
 		t.Fatalf("remaining_slots = %d, want 3", account.RemainingSlots)
 	}
+	if account.SellableSlots != 2 || account.CreatableSlots != 1 || !account.CanCreateSlots || !account.HasSlots {
+		t.Fatalf("capacity = sellable %d creatable %d can_create %t has_slots %t, want 2/1/true/true",
+			account.SellableSlots, account.CreatableSlots, account.CanCreateSlots, account.HasSlots)
+	}
 	if account.DaysRemaining == nil || *account.DaysRemaining != 3 {
 		t.Fatalf("days_remaining = %v, want 3", account.DaysRemaining)
 	}
@@ -42,6 +46,39 @@ func TestApplyAccountDerivedAggregatesAssignedUsersAndReviewFlag(t *testing.T) {
 	}
 	if !account.Sellable {
 		t.Fatal("active, unexpired account should be sellable")
+	}
+}
+
+func TestApplyAccountDerivedZeroSlotAccountIsNotSellable(t *testing.T) {
+	now := time.Now().UTC()
+	account := domain.InventoryAccount{Status: "active", SharingLimit: 5}
+
+	applyAccountDerived(&account, 0, 0, 0, now)
+
+	if account.HasSlots || account.SellableSlots != 0 {
+		t.Fatalf("zero-slot account = has_slots %t sellable_slots %d, want false/0", account.HasSlots, account.SellableSlots)
+	}
+	// NEC-258: the legacy number still says 5, but no seat can be sold and
+	// five new slot rows may be created.
+	if account.RemainingSlots != 5 || account.CreatableSlots != 5 || !account.CanCreateSlots {
+		t.Fatalf("headroom = remaining %d creatable %d can_create %t, want 5/5/true",
+			account.RemainingSlots, account.CreatableSlots, account.CanCreateSlots)
+	}
+}
+
+func TestApplyAccountDerivedFullAccountCannotCreateMoreSlots(t *testing.T) {
+	now := time.Now().UTC()
+	account := domain.InventoryAccount{Status: "active", SharingLimit: 5}
+
+	applyAccountDerived(&account, 5, 5, 0, now)
+
+	if account.SellableSlots != 5 || account.CreatableSlots != 0 || account.CanCreateSlots {
+		t.Fatalf("full account = sellable %d creatable %d can_create %t, want 5/0/false",
+			account.SellableSlots, account.CreatableSlots, account.CanCreateSlots)
+	}
+	// Legacy total headroom remains five because all five slots are free.
+	if account.RemainingSlots != 5 {
+		t.Fatalf("remaining_slots = %d, want 5", account.RemainingSlots)
 	}
 }
 
