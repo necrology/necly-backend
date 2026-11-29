@@ -401,10 +401,11 @@ func TestOutOfStockFailsAtomically(t *testing.T) {
 	provider := &stubProvider{}
 	svc := fixture.service(provider)
 	input := fixture.input(fixture.userA, "fixture-oos-0001", "")
-	// Quantity 1 with zero available slots should fail with ErrOutOfStock.
+	// Quantity 1 with zero available slots should fail with QuantityExceedsStockError.
 	input.Items = []service.CheckoutItemInput{{ProductPriceID: fixture.price, Quantity: 1}}
-	if _, err := svc.Checkout(context.Background(), input); !errors.Is(err, service.ErrOutOfStock) {
-		t.Fatalf("error = %v, want ErrOutOfStock", err)
+	var qtyErr *service.QuantityExceedsStockError
+	if _, err := svc.Checkout(context.Background(), input); !errors.As(err, &qtyErr) {
+		t.Fatalf("error = %v, want QuantityExceedsStockError", err)
 	}
 	if provider.calls.Load() != 0 {
 		t.Fatalf("provider calls = %d, want 0", provider.calls.Load())
@@ -417,21 +418,34 @@ func TestOutOfStockFailsAtomically(t *testing.T) {
 	}
 }
 
-// TestCheckoutRejectsQuantityGreaterThanOneForSingleAccountRule verifies that
-// the 1-account-1x rule rejects quantity > 1 even on a first checkout.
-func TestCheckoutRejectsQuantityGreaterThanOneForSingleAccountRule(t *testing.T) {
+// TestCheckoutAllowsQuantityGreaterThanOneWhenStockPermits verifies that
+// quantity > 1 is allowed for a first checkout when stock permits (NEC-254).
+// The 1-account-1x rule only blocks when the user already has an active order.
+func TestCheckoutAllowsQuantityGreaterThanOneWhenStockPermits(t *testing.T) {
 	fixture := newCheckoutFixture(t)
 	provider := &stubProvider{}
 	svc := fixture.service(provider)
-	input := fixture.input(fixture.userA, "fixture-qty-gt-1", "")
+	// Stock is 2 for fixture.price (see newCheckoutFixture).
+	// Quantity 2 should succeed for a user with no active order.
+	input := fixture.input(fixture.userA, "fixture-qty-gt-1-allowed", "")
 	input.Items = []service.CheckoutItemInput{{ProductPriceID: fixture.price, Quantity: 2}}
-	if _, err := svc.Checkout(context.Background(), input); !errors.Is(err, service.ErrProductAlreadySubscribed) {
-		t.Fatalf("error = %v, want ErrProductAlreadySubscribed", err)
+	result, err := svc.Checkout(context.Background(), input)
+	if err != nil {
+		t.Fatalf("checkout with qty=2 should succeed: %v", err)
 	}
-	if provider.calls.Load() != 0 {
-		t.Fatalf("provider calls = %d, want 0", provider.calls.Load())
+	if result == nil || result.Order.ID == "" {
+		t.Fatal("checkout returned no order")
 	}
-	assertCheckoutMutationCounts(t, fixture.db, 0, 0, 3)
+	if len(result.Order.Items) != 1 || result.Order.Items[0].Quantity != 2 {
+		t.Fatalf("order items = %#v, want 1 item with qty=2", result.Order.Items)
+	}
+	if provider.calls.Load() != 1 {
+		t.Fatalf("provider calls = %d, want 1", provider.calls.Load())
+	}
+	// 2 slots should be reserved
+	if reserved := countReservedSlots(t, fixture.db); reserved != 2 {
+		t.Fatalf("reserved slots = %d, want 2", reserved)
+	}
 }
 
 func TestExpectedSubtotalMismatchReturnsReviewableConflict(t *testing.T) {
@@ -772,4 +786,125 @@ func TestCheckoutRejectsUnknownChannelWithoutMutation(t *testing.T) {
 		t.Fatalf("provider calls = %d, want 0", provider.calls.Load())
 	}
 	assertCheckoutMutationCounts(t, fixture.db, 0, 0, 3)
+}
+
+// TestCheckoutQuantityExceedsStockRejected verifies that requesting more
+// quantity than available stock fails with QuantityExceedsStockError (NEC-254).
+func TestCheckoutQuantityExceedsStockRejected(t *testing.T) {
+	fixture := newCheckoutFixture(t)
+	provider := &stubProvider{}
+	svc := fixture.service(provider)
+	// Stock is 2 for fixture.price (see newCheckoutFixture).
+	// Quantity 3 should fail with QuantityExceedsStockError.
+	input := fixture.input(fixture.userA, "fixture-qty-exceeds-stock", "")
+	input.Items = []service.CheckoutItemInput{{ProductPriceID: fixture.price, Quantity: 3}}
+	var qtyErr *service.QuantityExceedsStockError
+	if _, err := svc.Checkout(context.Background(), input); !errors.As(err, &qtyErr) {
+		t.Fatalf("error = %v, want QuantityExceedsStockError", err)
+	}
+	if qtyErr.Available != 2 || qtyErr.Requested != 3 {
+		t.Fatalf("QuantityExceedsStockError = %#v, want Available=2 Requested=3", qtyErr)
+	}
+	if provider.calls.Load() != 0 {
+		t.Fatalf("provider calls = %d, want 0", provider.calls.Load())
+	}
+	assertCheckoutMutationCounts(t, fixture.db, 0, 0, 3)
+}
+
+// TestCheckoutAfterCancelledOrderAllowsNewCheckout verifies that after an order
+// is cancelled (and has no payment), the user can checkout again for the same
+// product with qty>1 as long as stock permits (NEC-254, baris 136).
+func TestCheckoutAfterCancelledOrderAllowsNewCheckout(t *testing.T) {
+	fixture := newCheckoutFixture(t)
+	provider := &stubProvider{}
+	svc := fixture.service(provider)
+
+	// First checkout with qty=1
+	input := fixture.input(fixture.userA, "fixture-cancel-reorder", "")
+	first, err := svc.Checkout(context.Background(), input)
+	if err != nil {
+		t.Fatalf("first checkout: %v", err)
+	}
+
+	// Delete the payment so CancelAndRelease can cancel the order
+	if err := fixture.db.Where("order_id = ?", first.Order.ID).Delete(&domain.Payment{}).Error; err != nil {
+		t.Fatalf("delete payment: %v", err)
+	}
+
+	// Cancel the order
+	if err := fixture.store.CancelAndRelease(context.Background(), first.Order.ID, time.Now().UTC()); err != nil {
+		t.Fatalf("cancel order: %v", err)
+	}
+
+	// Verify order is cancelled
+	var cancelledOrder domain.Order
+	if err := fixture.db.Where("id = ?", first.Order.ID).First(&cancelledOrder).Error; err != nil {
+		t.Fatalf("load cancelled order: %v", err)
+	}
+	if cancelledOrder.Status != domain.OrderCancelled {
+		t.Fatalf("order status = %s, want cancelled", cancelledOrder.Status)
+	}
+
+	// Second checkout with qty=2 should succeed (stock is 2, one was released)
+	input2 := fixture.input(fixture.userA, "fixture-cancel-reorder-2", "")
+	input2.Items = []service.CheckoutItemInput{{ProductPriceID: fixture.price, Quantity: 2}}
+	result, err := svc.Checkout(context.Background(), input2)
+	if err != nil {
+		t.Fatalf("checkout after cancel should succeed: %v", err)
+	}
+	if result == nil || result.Order.ID == "" {
+		t.Fatal("checkout returned no order")
+	}
+	if len(result.Order.Items) != 1 || result.Order.Items[0].Quantity != 2 {
+		t.Fatalf("order items = %#v, want 1 item with qty=2", result.Order.Items)
+	}
+	if provider.calls.Load() != 2 {
+		t.Fatalf("provider calls = %d, want 2", provider.calls.Load())
+	}
+	// 2 slots should be reserved
+	if reserved := countReservedSlots(t, fixture.db); reserved != 2 {
+		t.Fatalf("reserved slots = %d, want 2", reserved)
+	}
+}
+
+// TestCheckoutIdempotentRetryWithQuantityTwo verifies that retrying the same
+// checkout with qty=2 using the same idempotency key returns the stored order
+// (NEC-254).
+func TestCheckoutIdempotentRetryWithQuantityTwo(t *testing.T) {
+	fixture := newCheckoutFixture(t)
+	provider := &stubProvider{}
+	svc := fixture.service(provider)
+	// Stock is 2 for fixture.price.
+	input := fixture.input(fixture.userA, "fixture-idempotent-qty2", "")
+	input.Items = []service.CheckoutItemInput{{ProductPriceID: fixture.price, Quantity: 2}}
+
+	first, err := svc.Checkout(context.Background(), input)
+	if err != nil {
+		t.Fatalf("first checkout: %v", err)
+	}
+	if first == nil || first.Order.ID == "" {
+		t.Fatal("first checkout returned no order")
+	}
+	if len(first.Order.Items) != 1 || first.Order.Items[0].Quantity != 2 {
+		t.Fatalf("first order items = %#v, want 1 item with qty=2", first.Order.Items)
+	}
+
+	// Retry with same idempotency key
+	second, err := svc.Checkout(context.Background(), input)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if !second.Replayed {
+		t.Fatal("retry was not marked as replay")
+	}
+	if second.Order.ID != first.Order.ID {
+		t.Fatalf("retry order = %q, want %q", second.Order.ID, first.Order.ID)
+	}
+	if provider.calls.Load() != 1 {
+		t.Fatalf("provider calls = %d, want 1", provider.calls.Load())
+	}
+	// Stock should not be consumed again
+	if reserved := countReservedSlots(t, fixture.db); reserved != 2 {
+		t.Fatalf("reserved slots = %d, want 2 (retry must not consume stock)", reserved)
+	}
 }

@@ -1175,6 +1175,7 @@ func (r *Router) checkout(c *fiber.Ctx) error {
 
 func writeCheckoutError(c *fiber.Ctx, err error) error {
 	var priceChanged *service.PriceChangedError
+	var qtyExceeds *service.QuantityExceedsStockError
 	switch {
 	case errors.Is(err, service.ErrInvalidInput):
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -1191,6 +1192,11 @@ func writeCheckoutError(c *fiber.Ctx, err error) error {
 	case errors.Is(err, service.ErrPaymentChannelNotEligible):
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error": err.Error(), "code": "payment_channel_not_eligible",
+		})
+	case errors.As(err, &qtyExceeds):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"error": qtyExceeds.Error(), "code": "out_of_stock",
+			"available": qtyExceeds.Available, "requested": qtyExceeds.Requested,
 		})
 	case errors.Is(err, service.ErrOutOfStock):
 		return c.Status(fiber.StatusConflict).JSON(fiber.Map{

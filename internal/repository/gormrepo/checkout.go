@@ -143,7 +143,7 @@ func (s *Store) BeginCheckout(ctx context.Context, cmd service.CheckoutCommand) 
 				}
 			}
 			if price.ID == "" || price.SlotCount < int64(item.Quantity) {
-				return service.ErrOutOfStock
+				return &service.QuantityExceedsStockError{Available: price.SlotCount, Requested: int64(item.Quantity)}
 			}
 			subtotal += price.Amount * int64(item.Quantity)
 		}
@@ -217,7 +217,7 @@ func (s *Store) BeginCheckout(ctx context.Context, cmd service.CheckoutCommand) 
 				return fmt.Errorf("lock slots: %w", err)
 			}
 			if len(slots) < item.Quantity {
-				return service.ErrOutOfStock
+				return &service.QuantityExceedsStockError{Available: int64(len(slots)), Requested: int64(item.Quantity)}
 			}
 			orderItem := domain.OrderItem{
 				ID:             uuid.NewString(),
