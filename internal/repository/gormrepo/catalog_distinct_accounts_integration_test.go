@@ -66,8 +66,12 @@ func TestNEC256CatalogExposesMaxDistinctAccounts(t *testing.T) {
 	// checkout-relevant count with their own account excluded.
 	detail = catalogDetailForNEC256(t, fixture.store, context.Background(), fixture.product)
 	assertNEC256PriceCounts(t, detail, fixture.price, 2, anonAccounts)
+	// Customer A has used exactly one account. Whichever account was picked,
+	// the other one still has a free slot and has not been used by A, so A must
+	// still see exactly one allocatable account. (The previously hardcoded
+	// anonAccounts-1 was only correct when the first slot came from accountA.)
 	detailA := catalogDetailForNEC256(t, fixture.store, service.WithCatalogUserID(context.Background(), fixture.userA), fixture.product)
-	assertNEC256PriceCounts(t, detailA, fixture.price, 2, anonAccounts-1)
+	assertNEC256PriceCounts(t, detailA, fixture.price, 2, 1)
 	detailB := catalogDetailForNEC256(t, fixture.store, service.WithCatalogUserID(context.Background(), fixture.userB), fixture.product)
 	assertNEC256PriceCounts(t, detailB, fixture.price, 2, anonAccounts)
 
