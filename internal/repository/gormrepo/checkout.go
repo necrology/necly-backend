@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -201,6 +202,9 @@ func (s *Store) BeginCheckout(ctx context.Context, cmd service.CheckoutCommand) 
 			return fmt.Errorf("create order: %w", err)
 		}
 
+		// Slots already selected for a previous item of this same order must
+		// not count as "used by the customer" in the anti-reuse subquery.
+		var reservedInThisOrder []string
 		for _, item := range cmd.Items {
 			var price priceInfo
 			for _, p := range prices {
@@ -210,9 +214,12 @@ func (s *Store) BeginCheckout(ctx context.Context, cmd service.CheckoutCommand) 
 				}
 			}
 			// Reserve slots from distinct inventory accounts (max 1 slot per account per order item).
-			slots, err := s.reserveDistinctSlotsTx(tx, item.ProductPriceID, cmd.UserID, item.Quantity, now, cmd.PaymentDueAt)
+			slots, err := s.reserveDistinctSlotsTx(tx, item.ProductPriceID, cmd.UserID, item.Quantity, now, cmd.PaymentDueAt, reservedInThisOrder)
 			if err != nil {
 				return err
+			}
+			for _, slot := range slots {
+				reservedInThisOrder = append(reservedInThisOrder, slot.ID)
 			}
 			orderItem := domain.OrderItem{
 				ID:             uuid.NewString(),
@@ -573,30 +580,32 @@ func (s *Store) FindDistinctAvailableAccounts(ctx context.Context, productPriceI
 		return 0, service.ErrNotFound
 	}
 
+	// NEC-256: an account is "used" by this customer for this product when any
+	// live slot is owned or reserved by them. Do not require a sent delivery:
+	// a pending/processing order already occupies that physical account.
 	notExistsSQL := "NOT EXISTS (" +
 		"SELECT 1 FROM inventory_slots s2 " +
 		"JOIN order_items oi2 ON oi2.id = s2.order_item_id " +
 		"JOIN orders o2 ON o2.id = oi2.order_id " +
 		"JOIN product_prices pp2 ON pp2.id = oi2.product_price_id " +
-		"JOIN order_deliveries d2 ON d2.order_item_id = oi2.id " +
 		"WHERE s2.inventory_account_id = sl.inventory_account_id " +
 		"AND s2.status <> 'released' " +
-		"AND o2.user_id = ? " +
-		"AND pp2.product_id = ? " +
-		"AND d2.status = ?" +
+		"AND (o2.user_id = ? OR s2.reserved_by = ?) " +
+		"AND o2.status NOT IN ('cancelled', 'refunded', 'expired') " +
+		"AND pp2.product_id = ?" +
 		")"
 
 	// Count distinct inventory accounts that:
 	// 1. Have available slots for this product_price_id
 	// 2. Are active and not expired
-	// 3. Have not been used by this customer for this product (via sent delivery)
+	// 3. Have not been used or reserved by this customer for this product
 	var count int64
 	err = s.db.WithContext(ctx).Table("inventory_slots sl").
 		Select("COUNT(DISTINCT sl.inventory_account_id)").
 		Joins("JOIN inventory_accounts ia ON ia.id = sl.inventory_account_id").
 		Where("sl.product_price_id = ? AND sl.status = ?", productPriceID, "available").
 		Where("ia.status = ? AND (ia.expires_at IS NULL OR ia.expires_at > ?)", "active", time.Now().UTC()).
-		Where(notExistsSQL, userID, productID, domain.DeliverySent).
+		Where(notExistsSQL, userID, userID, productID).
 		Scan(&count).Error
 	if err != nil {
 		return 0, fmt.Errorf("count distinct available accounts: %w", err)
@@ -607,7 +616,7 @@ func (s *Store) FindDistinctAvailableAccounts(ctx context.Context, productPriceI
 // reserveDistinctSlotsTx reserves slots from distinct inventory accounts for
 // the given order item. Each account contributes at most one slot.
 // This is the core implementation of the business rule: qty N requires N different accounts.
-func (s *Store) reserveDistinctSlotsTx(tx *gorm.DB, productPriceID, userID string, quantity int, now, paymentDueAt time.Time) ([]domain.InventorySlot, error) {
+func (s *Store) reserveDistinctSlotsTx(tx *gorm.DB, productPriceID, userID string, quantity int, now, paymentDueAt time.Time, excludeSlotIDs []string) ([]domain.InventorySlot, error) {
 	// First get the product ID for the price
 	var productID string
 	err := tx.Model(&domain.ProductPrice{}).
@@ -621,21 +630,43 @@ func (s *Store) reserveDistinctSlotsTx(tx *gorm.DB, productPriceID, userID strin
 		return nil, service.ErrNotFound
 	}
 
+	// NEC-256: an account is "used" by this customer for this product when any
+	// live slot is owned or reserved by them. Do not require a sent delivery:
+	// a pending/processing order already occupies that physical account.
 	notExistsSQL := "NOT EXISTS (" +
 		"SELECT 1 FROM inventory_slots s2 " +
 		"JOIN order_items oi2 ON oi2.id = s2.order_item_id " +
 		"JOIN orders o2 ON o2.id = oi2.order_id " +
 		"JOIN product_prices pp2 ON pp2.id = oi2.product_price_id " +
-		"JOIN order_deliveries d2 ON d2.order_item_id = oi2.id " +
 		"WHERE s2.inventory_account_id = sl.inventory_account_id " +
 		"AND s2.status <> 'released' " +
-		"AND o2.user_id = ? " +
-		"AND pp2.product_id = ? " +
-		"AND d2.status = ?" +
+		"AND (o2.user_id = ? OR s2.reserved_by = ?) " +
+		"AND o2.status NOT IN ('cancelled', 'refunded', 'expired') " +
+		"AND pp2.product_id = ?" +
 		")"
 
+	notExistsArgs := []any{userID, userID, productID}
+	if len(excludeSlotIDs) > 0 {
+		notExistsSQL = strings.TrimSuffix(notExistsSQL, ")") + " AND s2.id NOT IN ?)"
+		notExistsArgs = append(notExistsArgs, excludeSlotIDs)
+	}
+
+	// NEC-256 race guard: lock every candidate account in a deterministic order
+	// before reading slots. Without this, two concurrent checkouts for the same
+	// customer could each lock a different empty slot on the same account and
+	// both observe the account as unused (the anti-reuse subquery only sees
+	// committed rows). Serialising on the account rows makes the check atomic.
+	var candidateAccounts []domain.InventoryAccount
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Table("inventory_accounts AS ia").
+		Joins("JOIN product_prices pp ON pp.product_id = ia.product_id AND pp.id = ?", productPriceID).
+		Where("ia.status = ? AND (ia.expires_at IS NULL OR ia.expires_at > ?)", "active", now).
+		Order("ia.id ASC").
+		Find(&candidateAccounts).Error; err != nil {
+		return nil, fmt.Errorf("lock candidate inventory accounts: %w", err)
+	}
+
 	// Find available slots from distinct accounts that haven't been used by this customer
-	// We need to lock the slots and accounts to prevent race conditions
 	var slots []domain.InventorySlot
 	err = tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 		Table("inventory_slots sl").
@@ -643,7 +674,7 @@ func (s *Store) reserveDistinctSlotsTx(tx *gorm.DB, productPriceID, userID strin
 		Joins("JOIN inventory_accounts ia ON ia.id = sl.inventory_account_id").
 		Where("sl.product_price_id = ? AND sl.status = ?", productPriceID, "available").
 		Where("ia.status = ? AND (ia.expires_at IS NULL OR ia.expires_at > ?)", "active", now).
-		Where(notExistsSQL, userID, productID, domain.DeliverySent).
+		Where(notExistsSQL, notExistsArgs...).
 		Order("sl.inventory_account_id, sl.created_at").
 		Limit(quantity * 5). // Fetch more than needed to allow distinct account filtering in Go
 		Find(&slots).Error
@@ -679,7 +710,7 @@ func (s *Store) ReserveDistinctSlots(ctx context.Context, cmd service.CheckoutCo
 	var slots []domain.InventorySlot
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var err error
-		slots, err = s.reserveDistinctSlotsTx(tx, productPriceID, userID, quantity, now, paymentDueAt)
+		slots, err = s.reserveDistinctSlotsTx(tx, productPriceID, userID, quantity, now, paymentDueAt, nil)
 		return err
 	})
 	return slots, err

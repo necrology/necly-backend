@@ -10,23 +10,26 @@ import (
 	"github.com/necly/services/internal/service"
 )
 
-// TestNEC160UsedUsersIsDistinctFromUsedSlots documents the dashboard contract:
-// a repeat buyer may occupy several rows without consuming another unique-user
-// seat, while a sixth distinct buyer is rejected.
-func TestNEC160UsedUsersIsDistinctFromUsedSlots(t *testing.T) {
+// TestNEC160UsedUsersCountsDistinctCustomers_NEC256 documents the dashboard
+// contract after NEC-256: one physical account may serve several customers,
+// but a single customer can occupy it only once. UsedSlots counts rows while
+// UsedUsers counts distinct buyers, and the distinction is now driven by the
+// anti-reuse rule rather than by repeat buyers sharing one account.
+func TestNEC160UsedUsersCountsDistinctCustomers_NEC256(t *testing.T) {
 	fixture := newNEC97Fixture(t)
 	ctx := context.Background()
 	accountID := fixture.account(t, "sharing-usage", 5, nil)
-	repeatUser := fixture.user(t, "repeat-user")
+	firstUser := fixture.user(t, "first-customer")
+	secondUser := fixture.user(t, "second-customer")
 
-	_ = fixture.order(t, repeatUser, accountID, 1, domain.OrderProcessing)
-	second := fixture.order(t, repeatUser, "", 1, domain.OrderProcessing)
+	_ = fixture.order(t, firstUser, accountID, 1, domain.OrderProcessing)
+	second := fixture.order(t, secondUser, "", 1, domain.OrderProcessing)
 	delivery := fixture.delivery(t, second.ID)
 	if _, err := fixture.store.AssignDeliveryAccount(ctx, second.ID, delivery.ID, accountID, time.Now().UTC()); err != nil {
-		t.Fatalf("repeat buyer assignment: %v", err)
+		t.Fatalf("second customer assignment: %v", err)
 	}
 
-	// Inventory list: two occupied rows, one unique user.
+	// Inventory list: two occupied rows belonging to two distinct customers.
 	accounts, _, err := fixture.store.ListAccounts(ctx, 1, 20, fixture.productID, "")
 	if err != nil {
 		t.Fatalf("list accounts: %v", err)
@@ -41,16 +44,16 @@ func TestNEC160UsedUsersIsDistinctFromUsedSlots(t *testing.T) {
 	if listed == nil {
 		t.Fatal("shared account not returned by inventory list")
 	}
-	if listed.UsedUsers != 1 || listed.AssignedUsers != 1 {
-		t.Fatalf("used_users = %d, assigned_users = %d, want 1/1", listed.UsedUsers, listed.AssignedUsers)
+	if listed.UsedUsers != 2 || listed.AssignedUsers != 2 {
+		t.Fatalf("used_users = %d, assigned_users = %d, want 2/2", listed.UsedUsers, listed.AssignedUsers)
 	}
 	if listed.UsedSlots != 2 {
 		t.Fatalf("used_slots = %d, want 2 rows", listed.UsedSlots)
 	}
 
-	// Delivery options for the repeat buyer must not pretend the buyer is a new
-	// user, and the row count must still be visible separately.
-	third := fixture.order(t, repeatUser, "", 1, domain.OrderProcessing)
+	// A customer who already holds this account must not be able to take
+	// another row on it (NEC-256 anti-reuse).
+	third := fixture.order(t, firstUser, "", 1, domain.OrderProcessing)
 	options, err := fixture.store.LoadDeliveryOptions(ctx, third.ID)
 	if err != nil {
 		t.Fatalf("load delivery options: %v", err)
@@ -65,16 +68,12 @@ func TestNEC160UsedUsersIsDistinctFromUsedSlots(t *testing.T) {
 	if option == nil {
 		t.Fatal("shared account missing from delivery options")
 	}
-	if option.UsedUsers != 1 || option.AssignedUsers != 1 {
-		t.Fatalf("option used_users = %d/%d, want 1/1", option.UsedUsers, option.AssignedUsers)
+	if option.UsedUsers != 2 || option.UsedSlots != 2 {
+		t.Fatalf("option used_users = %d/%d used_slots = %d, want 2/2", option.UsedUsers, option.AssignedUsers, option.UsedSlots)
 	}
-	if option.UsedSlots != 2 {
-		t.Fatalf("option used_slots = %d, want 2", option.UsedSlots)
+	if option.CanAssign {
+		t.Fatal("NEC-256: repeat customer must not reuse the same inventory account")
 	}
-	if !option.CanAssign {
-		t.Fatal("repeat buyer should be able to use another row on the same account")
-	}
-
 }
 
 func TestNEC160SixthDistinctUserIsRejected(t *testing.T) {

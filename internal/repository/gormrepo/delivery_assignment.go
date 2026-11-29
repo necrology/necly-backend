@@ -124,18 +124,21 @@ func accountUserAssignedTx(tx *gorm.DB, accountID, userID, excludeOrderItemID st
 	return count > 0, nil
 }
 
-// accountUsedByCustomerTx answers "has this buyer already received this account
-// for this product?". Only a successfully sent delivery counts: an order that is
-// still waiting for approval has not used the account yet.
+// accountUsedByCustomerTx answers "has this buyer already been allocated this
+// account for this product?". NEC-256 makes this the primary anti-reuse guard:
+// any live slot (reserved or assigned, not just a sent delivery) owned or
+// reserved by the customer counts. Released audit rows are excluded, and the
+// current order is excluded so retrying the same assignment is a no-op.
 func accountUsedByCustomerTx(tx *gorm.DB, accountID, userID, productID, excludeOrderID string) (bool, error) {
 	var count int64
 	if err := tx.Table("inventory_slots AS s").
 		Joins("JOIN order_items oi ON oi.id = s.order_item_id").
 		Joins("JOIN orders o ON o.id = oi.order_id").
 		Joins("JOIN product_prices pp ON pp.id = oi.product_price_id").
-		Joins("JOIN order_deliveries d ON d.order_item_id = oi.id AND d.status = ?", domain.DeliverySent).
-		Where("s.inventory_account_id = ? AND s.status <> ? AND o.user_id = ? AND pp.product_id = ? AND o.id <> ?",
-			accountID, "released", userID, productID, excludeOrderID).
+		Where("s.inventory_account_id = ? AND s.status <> ? AND (o.user_id = ? OR s.reserved_by = ?) "+
+			"AND pp.product_id = ? AND o.id <> ? AND o.status NOT IN ?",
+			accountID, "released", userID, userID, productID, excludeOrderID,
+			[]domain.OrderStatus{domain.OrderCancelled, domain.OrderRefunded, domain.OrderExpired}).
 		Count(&count).Error; err != nil {
 		return false, fmt.Errorf("check account reuse: %w", err)
 	}
@@ -271,6 +274,18 @@ func (s *Store) findDistinctUnusedAccountsTx(tx *gorm.DB, productID, userID, exc
 	return chosen, nil
 }
 
+// deliveryAllocationError keeps the delivery ledger's historical
+// ErrNoAlternativeAccount contract when the distinct-account allocator runs
+// out of unused accounts. Checkout keeps the richer
+// InsufficientDistinctAccountsError with available/requested counts.
+func deliveryAllocationError(err error) error {
+	var insufficient *service.InsufficientDistinctAccountsError
+	if errors.As(err, &insufficient) {
+		return service.ErrNoAlternativeAccount
+	}
+	return err
+}
+
 func (s *Store) loadDeliveryContextTx(tx *gorm.DB, orderID, deliveryID string) (*domain.Order, *domain.OrderDelivery, *domain.OrderItem, deliveryItemMeta, []domain.InventorySlot, error) {
 	var order domain.Order
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", orderID).First(&order).Error; err != nil {
@@ -390,7 +405,7 @@ func (s *Store) PrepareDeliveryAssignment(ctx context.Context, orderID, orderIte
 		// Find distinct unused accounts for each slot
 		chosenAccounts, err := s.findDistinctUnusedAccountsTx(tx, meta.ProductID, order.UserID, order.ID, item.ID, item.Quantity, now, nil)
 		if err != nil {
-			return err
+			return deliveryAllocationError(err)
 		}
 
 		// Assign each slot to a different account
@@ -487,7 +502,7 @@ func (s *Store) AssignDeliveryAccount(ctx context.Context, orderID, deliveryID, 
 			exclude := map[string]bool{account.ID: true}
 			additionalAccounts, err := s.findDistinctUnusedAccountsTx(tx, meta.ProductID, order.UserID, order.ID, item.ID, item.Quantity-1, now, exclude)
 			if err != nil {
-				return err
+				return deliveryAllocationError(err)
 			}
 			// Assign remaining slots to additional accounts
 			for i := 1; i < item.Quantity; i++ {
@@ -616,7 +631,7 @@ func (s *Store) ReplaceDeliveryAccount(ctx context.Context, orderID, deliveryID,
 			}
 			additionalAccounts, err := s.findDistinctUnusedAccountsTx(tx, meta.ProductID, order.UserID, order.ID, item.ID, item.Quantity-1, now, exclude)
 			if err != nil {
-				return err
+				return deliveryAllocationError(err)
 			}
 			newAccounts = append([]string{account.ID}, additionalAccounts...)
 		} else {

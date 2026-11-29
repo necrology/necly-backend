@@ -583,17 +583,13 @@ func (s *Store) UpdateSlotStatus(ctx context.Context, slotID, status string, now
 	return nil
 }
 
+// FindAvailableSlots is the public inventory view of slot selection. NEC-256
+// requires the same allocation rule as checkout: one slot per distinct account,
+// excluding accounts already held by this customer. It delegates to the shared
+// transactional allocator instead of taking the first N available rows.
 func (s *Store) FindAvailableSlots(ctx context.Context, productPriceID string, quantity int, paymentDueAt time.Time, userID string, now time.Time) ([]domain.InventorySlot, error) {
-	var slots []domain.InventorySlot
-	err := s.db.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-		Where("product_price_id = ? AND status = ?", productPriceID, "available").
-		Limit(quantity).
-		Find(&slots).Error
-	if err != nil {
-		return nil, fmt.Errorf("find available slots: %w", err)
-	}
-	if len(slots) < quantity {
-		return nil, service.ErrOutOfStock
-	}
-	return slots, nil
+	return s.ReserveDistinctSlots(ctx, service.CheckoutCommand{
+		UserID:       userID,
+		PaymentDueAt: paymentDueAt,
+	}, nil, productPriceID, userID, quantity, now, paymentDueAt)
 }

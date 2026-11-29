@@ -126,13 +126,14 @@ func TestCheckoutSecondOrderForSameProductRejected_baris133(t *testing.T) {
 	if err := db.Create(&delivery).Error; err != nil {
 		t.Fatalf("create delivery: %v", err)
 	}
-	// Second checkout for same product - should be rejected with service.ErrProductAlreadySubscribed
+	// Second checkout for same product - rejected because no unused account remains (NEC-256)
 	_, err = svc.Checkout(context.Background(), service.CheckoutInput{
 		UserID: userID, IdempotencyKey: "second-checkout",
 		Items: []service.CheckoutItemInput{{ProductPriceID: priceID, Quantity: 1}},
 	})
-	if !errors.Is(err, service.ErrProductAlreadySubscribed) {
-		t.Fatalf("second checkout error = %v, want service.ErrProductAlreadySubscribed", err)
+	var distinctErr *service.InsufficientDistinctAccountsError
+	if !errors.As(err, &distinctErr) {
+		t.Fatalf("second checkout error = %v, want InsufficientDistinctAccountsError", err)
 	}
 	if provider.calls.Load() != 1 {
 		t.Fatalf("provider calls = %d, want 1 (second checkout should not call provider)", provider.calls.Load())
@@ -389,8 +390,9 @@ func TestCheckoutPendingDeliveryNotCountedAsSubscribed_baris133(t *testing.T) {
 	if err == nil {
 		t.Fatal("second checkout should be blocked by active order check")
 	}
-	if !errors.Is(err, service.ErrProductAlreadySubscribed) {
-		t.Fatalf("second checkout error = %v, want ErrProductAlreadySubscribed", err)
+	var distinctErr *service.InsufficientDistinctAccountsError
+	if !errors.As(err, &distinctErr) {
+		t.Fatalf("second checkout error = %v, want InsufficientDistinctAccountsError", err)
 	}
 	// Provider should NOT be called for the blocked checkout
 	if provider.calls.Load() != 1 {
@@ -626,7 +628,7 @@ func TestCheckoutCancelledOrderAllowsRecheckout_baris136(t *testing.T) {
 	if err := db.Model(&order).Update("status", domain.OrderCompleted).Error; err != nil {
 		t.Fatalf("update order status: %v", err)
 	}
-	// Second checkout for same product - should be BLOCKED (409) because order is active
+	// Second checkout for same product - blocked because every account is already used (NEC-256)
 	_, err = svc.Checkout(context.Background(), service.CheckoutInput{
 		UserID: userID, IdempotencyKey: "baris136-second-active",
 		Items: []service.CheckoutItemInput{{ProductPriceID: priceID, Quantity: 1}},
@@ -634,8 +636,9 @@ func TestCheckoutCancelledOrderAllowsRecheckout_baris136(t *testing.T) {
 	if err == nil {
 		t.Fatal("second checkout should have been blocked for active order")
 	}
-	if !errors.Is(err, service.ErrProductAlreadySubscribed) {
-		t.Fatalf("second checkout error = %v, want ErrProductAlreadySubscribed", err)
+	var distinctErr *service.InsufficientDistinctAccountsError
+	if !errors.As(err, &distinctErr) {
+		t.Fatalf("second checkout error = %v, want InsufficientDistinctAccountsError", err)
 	}
 	// Now cancel the order (simulating refund/cancelled/expired)
 	if err := db.Model(&order).Update("status", domain.OrderCancelled).Error; err != nil {
@@ -765,8 +768,9 @@ func TestCheckoutRefundedOrderAllowsRecheckout_baris136(t *testing.T) {
 	if err == nil {
 		t.Fatal("second checkout should have been blocked for delivered order")
 	}
-	if !errors.Is(err, service.ErrProductAlreadySubscribed) {
-		t.Fatalf("second checkout error = %v, want ErrProductAlreadySubscribed", err)
+	var distinctErr *service.InsufficientDistinctAccountsError
+	if !errors.As(err, &distinctErr) {
+		t.Fatalf("second checkout error = %v, want InsufficientDistinctAccountsError", err)
 	}
 	// Now refund the order
 	if err := db.Model(&order).Update("status", domain.OrderRefunded).Error; err != nil {
@@ -896,8 +900,9 @@ func TestCheckoutExpiredOrderAllowsRecheckout_baris136(t *testing.T) {
 	if err == nil {
 		t.Fatal("second checkout should have been blocked for processing order")
 	}
-	if !errors.Is(err, service.ErrProductAlreadySubscribed) {
-		t.Fatalf("second checkout error = %v, want ErrProductAlreadySubscribed", err)
+	var distinctErr *service.InsufficientDistinctAccountsError
+	if !errors.As(err, &distinctErr) {
+		t.Fatalf("second checkout error = %v, want InsufficientDistinctAccountsError", err)
 	}
 	// Now expire the order
 	if err := db.Model(&order).Update("status", domain.OrderExpired).Error; err != nil {
