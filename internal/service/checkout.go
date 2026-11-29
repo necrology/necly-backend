@@ -201,6 +201,18 @@ func (e *PriceChangedError) Error() string {
 	return "Harga pesanan berubah; silakan periksa total terbaru"
 }
 
+// QuantityExceedsStockError reports that the requested quantity exceeds
+// available stock for a product price. The caller must show the remaining
+// stock to the buyer so they can adjust the quantity.
+type QuantityExceedsStockError struct {
+	Available int64
+	Requested int64
+}
+
+func (e *QuantityExceedsStockError) Error() string {
+	return fmt.Sprintf("Stok tidak cukup untuk kuantitas yang diminta. Sisa stok: %d", e.Available)
+}
+
 type CheckoutService struct {
 	repo       CheckoutRepository
 	provider   PaymentProvider
@@ -336,9 +348,9 @@ func (s *CheckoutService) Checkout(ctx context.Context, input CheckoutInput) (*C
 
 // rejectRepeatProduct enforces "one Necly account = one purchase per product".
 // It checks for any active order (processing, shipped, delivered, completed)
-// for the same product, not just sent deliveries. It also rejects quantity > 1
-// for products subject to the 1-account-1x rule. Cancelled/refunded/expired
-// orders do NOT block a new checkout (per baris 136).
+// for the same product. Quantity > 1 is allowed (for multiple accounts) as
+// long as stock permits. Cancelled/refunded/expired orders do NOT block a
+// new checkout (per baris 136).
 func (s *CheckoutService) rejectRepeatProduct(ctx context.Context, input CheckoutInput) error {
 	priceIDs := make([]string, 0, len(input.Items))
 	for _, item := range input.Items {
@@ -348,23 +360,19 @@ func (s *CheckoutService) rejectRepeatProduct(ctx context.Context, input Checkou
 	if err != nil {
 		return fmt.Errorf("load product ids: %w", err)
 	}
-	// Collect max quantity per product (handles multiple price IDs for same product).
-	maxQtyPerProduct := make(map[string]int, len(productIDMap))
-	for _, item := range input.Items {
-		if pid, ok := productIDMap[item.ProductPriceID]; ok && pid != "" {
-			if item.Quantity > maxQtyPerProduct[pid] {
-				maxQtyPerProduct[pid] = item.Quantity
-			}
-		}
-	}
-	// Check each product once: active order + quantity > 1.
+	// Check each product once: only reject if user already has an active order.
+	// Quantity > 1 is allowed (for multiple accounts) as long as stock permits.
 	// Exclude orders from the same idempotency key to allow retries.
-	for productID, maxQty := range maxQtyPerProduct {
-		hasActive, err := s.repo.UserHasActiveOrderForProduct(ctx, input.UserID, productID, input.IdempotencyKey)
+	for _, item := range input.Items {
+		pid, ok := productIDMap[item.ProductPriceID]
+		if !ok || pid == "" {
+			continue
+		}
+		hasActive, err := s.repo.UserHasActiveOrderForProduct(ctx, input.UserID, pid, input.IdempotencyKey)
 		if err != nil {
 			return fmt.Errorf("check existing subscription: %w", err)
 		}
-		if hasActive || maxQty > 1 {
+		if hasActive {
 			return ErrProductAlreadySubscribed
 		}
 	}
