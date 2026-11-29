@@ -805,10 +805,20 @@ func (s *Store) LoadDeliveryOptions(ctx context.Context, orderID string) ([]serv
 				Count(&available).Error; err != nil {
 				return nil, fmt.Errorf("count available slots: %w", err)
 			}
-			usedSlots := usage.Rows - available
+			// usage.Rows counts every non-released row, including empty
+			// "available" seats. Only rows minus available are actually occupied.
+			// NEC-260: comparing all rows against the sharing limit disabled
+			// accounts that still had plenty of empty seats.
+			usedSeats := usage.Rows - available
+			if usedSeats < 0 {
+				usedSeats = 0
+			}
+			assignedToItem := int64(assignedPerAccount[account.ID])
+			usedSlots := usedSeats + assignedToItem
 			// RemainingSlots = total capacity headroom under the sharing limit.
-			// effectiveLimit - usedSlots - assignedToCurrentItem (floored at 0, NOT capped at available).
-			remaining := int64(limit) - usedSlots - int64(assignedPerAccount[account.ID])
+			// effectiveLimit - occupied seats, including this item's existing slots
+			// (floored at 0, NOT capped at available).
+			remaining := int64(limit) - usedSlots
 			if remaining < 0 {
 				remaining = 0
 			}
@@ -817,23 +827,23 @@ func (s *Store) LoadDeliveryOptions(ctx context.Context, orderID string) ([]serv
 				return nil, err
 			}
 			usedUsers := int(usage.Users)
-			if assignedPerAccount[account.ID] > 0 && !buyerAssigned {
+			if assignedToItem > 0 && !buyerAssigned {
 				usedUsers++
 			}
 			addedUsers := int64(0)
 			if !buyerAssigned {
 				addedUsers = 1
 			}
-			// NEC-256: For qty > 1, each account can contribute at most 1 slot
-			canAssign := !usedByCustomer && int(usage.Rows)+item.Quantity <= limit &&
-				usage.Users+addedUsers <= int64(service.MaxSharingLimit)
-			// If qty > 1, admin must understand they're picking the FIRST account;
-			// additional accounts will be auto-selected.
-			if item.Quantity > 1 && assignedPerAccount[account.ID] == 0 {
-				// Show that this account can be the primary for a multi-account assignment
-				canAssign = !usedByCustomer && usage.Rows+1 <= int64(limit) &&
-					usage.Users+addedUsers <= int64(service.MaxSharingLimit)
+			// NEC-260: an assignment only adds a new seat when the item does not
+			// already occupy this account. Re-selecting that account is
+			// idempotent and must remain possible. For qty > 1 the chosen account
+			// receives exactly one seat; the rest go to distinct accounts.
+			newSeats := int64(1)
+			if assignedToItem > 0 {
+				newSeats = 0
 			}
+			canAssign := !usedByCustomer && usedSeats+newSeats <= int64(limit) &&
+				usage.Users+addedUsers <= int64(service.MaxSharingLimit)
 			options = append(options, service.DeliveryAccountOption{
 				InventoryAccountID: account.ID,
 				Label:              account.Label,
@@ -843,7 +853,7 @@ func (s *Store) LoadDeliveryOptions(ctx context.Context, orderID string) ([]serv
 				SharingLimit:       limit,
 				UsedUsers:          usedUsers,
 				AssignedUsers:      usedUsers,
-				UsedSlots:          int(usage.Rows) + assignedPerAccount[account.ID],
+				UsedSlots:          int(usedSlots),
 				RemainingSlots:     int(remaining),
 				UsedByCustomer:     usedByCustomer,
 				AssignedToItem:     assignedPerAccount[account.ID] > 0,

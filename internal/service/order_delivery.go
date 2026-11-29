@@ -97,8 +97,9 @@ type DeliveryAccountOption struct {
 }
 
 // DeliveryItemOptions groups the candidate accounts for one order item. The
-// admin picks one account for the delivery; a quantity above the five-user cap
-// is reported as not assignable rather than silently split.
+// admin picks one account for the first delivery seat; NEC-256 splits a
+// quantity above one across distinct accounts instead of putting every seat on
+// the chosen account.
 type DeliveryItemOptions struct {
 	DeliveryID         string                  `json:"delivery_id"`
 	OrderItemID        string                  `json:"order_item_id"`
