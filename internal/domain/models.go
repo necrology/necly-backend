@@ -196,11 +196,26 @@ type InventoryAccount struct {
 	// inventory_slots and never stored on the account row. The list endpoint
 	// exposes them so the dashboard can show capacity without issuing one query
 	// per account.
-	TotalSlots     int  `json:"total_slots" gorm:"-"`
-	AvailableSlots int  `json:"available_slots" gorm:"-"`
-	UsedSlots      int  `json:"used_slots" gorm:"-"`
-	RemainingSlots int  `json:"remaining_slots" gorm:"-"`
-	Sellable       bool `json:"sellable" gorm:"-"`
+	TotalSlots     int `json:"total_slots" gorm:"-"`
+	AvailableSlots int `json:"available_slots" gorm:"-"`
+	UsedSlots      int `json:"used_slots" gorm:"-"`
+	// RemainingSlots is the legacy total headroom under the effective sharing
+	// limit: available slots plus slots that could still be created. It is kept
+	// for existing clients, but it must not be read as sellable stock.
+	RemainingSlots int `json:"remaining_slots" gorm:"-"`
+	// SellableSlots is the number of available slot rows: the seats checkout
+	// can actually reserve right now.
+	SellableSlots int `json:"sellable_slots" gorm:"-"`
+	// CreatableSlots is the remaining room for new slot rows under the effective
+	// sharing limit, before any new row is inserted.
+	CreatableSlots int  `json:"creatable_slots" gorm:"-"`
+	CanCreateSlots bool `json:"can_create_slots" gorm:"-"`
+	// HasSlots is false for an account that has no inventory_slots yet. Such an
+	// account cannot serve an order even though its lifetime capacity may be 5.
+	HasSlots bool `json:"has_slots" gorm:"-"`
+	// Sellable keeps its historical meaning: the account itself is active and
+	// unexpired. Read SellableSlots/HasSlots to know whether it can sell now.
+	Sellable bool `json:"sellable" gorm:"-"`
 	// UsedUsers is the number of distinct active buyers on this account. It is
 	// deliberately separate from UsedSlots: a repeated buyer can occupy more
 	// than one slot without consuming another five-user seat.

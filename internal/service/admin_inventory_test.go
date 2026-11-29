@@ -21,6 +21,10 @@ type stubInventoryRepo struct {
 	productID string
 	priceErr  error
 
+	firstActivePriceID  string
+	firstActivePriceErr error
+	priceOwners         map[string]string
+
 	productExists bool
 	productErr    error
 
@@ -35,6 +39,11 @@ type stubInventoryRepo struct {
 
 	createdAccount *domain.InventoryAccount
 	createErr      error
+
+	createdWithSlots *domain.InventoryAccount
+	initialPriceID   string
+	initialSlots     []domain.InventorySlot
+	slotsCreateErr   error
 
 	updatedAccount *domain.InventoryAccount
 	updateErr      error
@@ -58,11 +67,25 @@ type stubInventoryRepo struct {
 	backfilledEmail   string
 }
 
-func (s *stubInventoryRepo) GetPriceProductID(context.Context, string) (string, error) {
+func (s *stubInventoryRepo) GetPriceProductID(_ context.Context, priceID string) (string, error) {
 	if s.priceErr != nil {
 		return "", s.priceErr
 	}
+	if s.priceOwners != nil {
+		owner, ok := s.priceOwners[priceID]
+		if !ok {
+			return "", ErrNotFound
+		}
+		return owner, nil
+	}
 	return s.productID, nil
+}
+
+func (s *stubInventoryRepo) FirstActivePriceID(context.Context, string) (string, error) {
+	if s.firstActivePriceErr != nil {
+		return "", s.firstActivePriceErr
+	}
+	return s.firstActivePriceID, nil
 }
 
 func (s *stubInventoryRepo) ProductExists(context.Context, string) (bool, error) {
@@ -80,6 +103,17 @@ func (s *stubInventoryRepo) CreateAccount(_ context.Context, a *domain.Inventory
 	// mengembalikannya, jadi menyimpan pointer akan kehilangan buktinya.
 	copied := *a
 	s.createdAccount = &copied
+	return nil
+}
+
+func (s *stubInventoryRepo) CreateAccountWithSlots(_ context.Context, a *domain.InventoryAccount, priceID string, slots []domain.InventorySlot) error {
+	if s.slotsCreateErr != nil {
+		return s.slotsCreateErr
+	}
+	copied := *a
+	s.createdWithSlots = &copied
+	s.initialPriceID = priceID
+	s.initialSlots = append(s.initialSlots, slots...)
 	return nil
 }
 
@@ -359,6 +393,202 @@ func TestCreateInventoryAccount_RejectsOverlongLabel(t *testing.T) {
 
 	if !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("galat %v, ingin ErrInvalidInput", err)
+	}
+}
+
+func TestInventoryAccountJSONSeparatesSellableAndCreatableCapacity(t *testing.T) {
+	account := domain.InventoryAccount{SharingLimit: 5}
+	applyCapacityForTest := func(total, available int) map[string]any {
+		account.TotalSlots, account.AvailableSlots = total, available
+		ApplyAccountCapacityFields(&account)
+		raw, err := json.Marshal(account)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return payload
+	}
+	for _, key := range []string{"remaining_slots", "sellable_slots", "creatable_slots", "can_create_slots", "has_slots"} {
+		if _, ok := applyCapacityForTest(0, 0)[key]; !ok {
+			t.Fatalf("payload tidak memuat %q", key)
+		}
+	}
+	empty := applyCapacityForTest(0, 0)
+	if empty["sellable_slots"] != float64(0) || empty["has_slots"] != false ||
+		empty["creatable_slots"] != float64(5) || empty["can_create_slots"] != true {
+		t.Fatalf("payload akun kosong = %+v", empty)
+	}
+	full := applyCapacityForTest(5, 5)
+	if full["sellable_slots"] != float64(5) || full["creatable_slots"] != float64(0) || full["can_create_slots"] != false {
+		t.Fatalf("payload akun penuh = %+v", full)
+	}
+}
+
+func TestCreateInventoryAccountWithoutInitialSlotsReportsNoSellableCapacity(t *testing.T) {
+	productID := uuid.NewString()
+	repo := &stubInventoryRepo{productExists: true}
+	svc := NewAdminInventoryService(repo, testCipher(t))
+
+	account, err := svc.CreateInventoryAccount(context.Background(), CreateInventoryAccountInput{
+		ProductID:    productID,
+		Credentials:  "user@example.test:pass",
+		SharingLimit: 5,
+	})
+	if err != nil {
+		t.Fatalf("CreateInventoryAccount: %v", err)
+	}
+	if account.HasSlots || account.SellableSlots != 0 || account.TotalSlots != 0 {
+		t.Fatalf("empty account looks sellable: has_slots=%t sellable=%d total=%d", account.HasSlots, account.SellableSlots, account.TotalSlots)
+	}
+	// Legacy headroom is still five; the real creation room is also five here.
+	if account.RemainingSlots != 5 || account.CreatableSlots != 5 || !account.CanCreateSlots {
+		t.Fatalf("capacity = remaining %d creatable %d can_create %t, want 5/5/true", account.RemainingSlots, account.CreatableSlots, account.CanCreateSlots)
+	}
+	if repo.createdWithSlots != nil {
+		t.Fatal("tanpa initial_slots tidak boleh membuat slot")
+	}
+}
+
+func TestCreateInventoryAccountWithInitialSlotsUsesFirstActivePrice(t *testing.T) {
+	productID := uuid.NewString()
+	repo := &stubInventoryRepo{
+		productExists:      true,
+		firstActivePriceID: "price-auto",
+		priceOwners:        map[string]string{"price-auto": productID},
+	}
+	svc := NewAdminInventoryService(repo, testCipher(t))
+
+	account, err := svc.CreateInventoryAccount(context.Background(), CreateInventoryAccountInput{
+		ProductID:    productID,
+		Credentials:  "user@example.test:pass",
+		SharingLimit: 5,
+		InitialSlots: 3,
+	})
+	if err != nil {
+		t.Fatalf("CreateInventoryAccount: %v", err)
+	}
+	if repo.createdAccount != nil || repo.createdWithSlots == nil {
+		t.Fatal("akun dengan slot awal harus dibuat lewat jalur atomik")
+	}
+	if len(repo.initialSlots) != 3 {
+		t.Fatalf("slot awal = %d, ingin 3", len(repo.initialSlots))
+	}
+	for i, slot := range repo.initialSlots {
+		if slot.ProductPriceID != "price-auto" || slot.Status != "available" {
+			t.Fatalf("slot %d = %+v, ingin available pada price-auto", i, slot)
+		}
+	}
+	if repo.initialPriceID != "price-auto" {
+		t.Fatalf("price = %q, ingin price-auto", repo.initialPriceID)
+	}
+	if !account.HasSlots || account.TotalSlots != 3 || account.SellableSlots != 3 || account.AvailableSlots != 3 {
+		t.Fatalf("capacity = has %t total %d sellable %d available %d, want true/3/3/3", account.HasSlots, account.TotalSlots, account.SellableSlots, account.AvailableSlots)
+	}
+	// 3 slots tersedia + 2 kuota pembuatan = 5 remaining legacy.
+	if account.RemainingSlots != 5 || account.CreatableSlots != 2 || !account.CanCreateSlots {
+		t.Fatalf("headroom = remaining %d creatable %d can_create %t, want 5/2/true", account.RemainingSlots, account.CreatableSlots, account.CanCreateSlots)
+	}
+}
+
+func TestCreateInventoryAccountWithInitialSlotsHonoursExplicitPrice(t *testing.T) {
+	productID := uuid.NewString()
+	repo := &stubInventoryRepo{
+		productExists:       true,
+		firstActivePriceErr: errors.New("harga default tidak boleh dipakai"),
+		priceOwners:         map[string]string{"price-explicit": productID},
+	}
+	svc := NewAdminInventoryService(repo, testCipher(t))
+
+	if _, err := svc.CreateInventoryAccount(context.Background(), CreateInventoryAccountInput{
+		ProductID:      productID,
+		Credentials:    "user@example.test:pass",
+		ProductPriceID: "price-explicit",
+		InitialSlots:   1,
+	}); err != nil {
+		t.Fatalf("CreateInventoryAccount: %v", err)
+	}
+	if repo.initialPriceID != "price-explicit" {
+		t.Fatalf("price = %q, ingin price-explicit", repo.initialPriceID)
+	}
+}
+
+func TestCreateInventoryAccountWithInitialSlotsRejectsInvalidRequests(t *testing.T) {
+	productID := uuid.NewString()
+	for _, tc := range []struct {
+		name  string
+		input CreateInventoryAccountInput
+		want  error
+	}{
+		{
+			name: "slot melebihi batas maksimum",
+			input: CreateInventoryAccountInput{
+				ProductID: productID, Credentials: "user@example.test:pass", InitialSlots: MaxSharingLimit + 1,
+			},
+			want: ErrInvalidInput,
+		},
+		{
+			name: "slot negatif",
+			input: CreateInventoryAccountInput{
+				ProductID: productID, Credentials: "user@example.test:pass", InitialSlots: -1,
+			},
+			want: ErrInvalidInput,
+		},
+		{
+			name: "slot melebihi sharing_limit",
+			input: CreateInventoryAccountInput{
+				ProductID: productID, Credentials: "user@example.test:pass", SharingLimit: 2, InitialSlots: 3,
+			},
+			want: ErrSharingLimitExceeded,
+		},
+		{
+			name: "slot melebihi default sharing_limit",
+			input: CreateInventoryAccountInput{
+				ProductID: productID, Credentials: "user@example.test:pass", InitialSlots: 2,
+			},
+			want: ErrSharingLimitExceeded,
+		},
+		{
+			name: "harga milik produk lain",
+			input: CreateInventoryAccountInput{
+				ProductID: productID, Credentials: "user@example.test:pass", SharingLimit: 2,
+				ProductPriceID: "price-other", InitialSlots: 1,
+			},
+			want: ErrInventoryAccountMismatch,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &stubInventoryRepo{
+				productExists:      true,
+				productID:          productID,
+				firstActivePriceID: "price-auto",
+				priceOwners:        map[string]string{"price-auto": productID, "price-other": uuid.NewString()},
+			}
+			svc := NewAdminInventoryService(repo, testCipher(t))
+
+			_, err := svc.CreateInventoryAccount(context.Background(), tc.input)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, ingin %v", err, tc.want)
+			}
+			if repo.createdAccount != nil || repo.createdWithSlots != nil {
+				t.Fatal("akun tidak valid tetap disimpan")
+			}
+		})
+	}
+}
+
+func TestCreateInventoryAccountWithInitialSlotsRequiresActivePrice(t *testing.T) {
+	productID := uuid.NewString()
+	repo := &stubInventoryRepo{productExists: true, firstActivePriceErr: ErrNotFound}
+	svc := NewAdminInventoryService(repo, testCipher(t))
+
+	_, err := svc.CreateInventoryAccount(context.Background(), CreateInventoryAccountInput{
+		ProductID: productID, Credentials: "user@example.test:pass", InitialSlots: 1,
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("error = %v, ingin ErrNotFound", err)
 	}
 }
 
