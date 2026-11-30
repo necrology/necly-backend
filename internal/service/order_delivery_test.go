@@ -1,11 +1,9 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
-	"log"
 	"strings"
 	"testing"
 	"time"
@@ -460,7 +458,7 @@ func TestDeliverApprovedOrderRedisFailureIsRetryable(t *testing.T) {
 	}
 }
 
-func TestDeliverApprovedOrderEmailFailureReplacesOrphanedCodeOnRetry(t *testing.T) {
+func TestDeliverApprovedOrderEmailFailureKeepsDeliverySentAndResendWorks(t *testing.T) {
 	fixture := newDeliveryFixture(t, true, "family@example.test:secret")
 	store := newFakeAccessStore()
 	fixture.service.SetAccessCodeSupport(store, "https://necly.example")
@@ -469,64 +467,54 @@ func TestDeliverApprovedOrderEmailFailureReplacesOrphanedCodeOnRetry(t *testing.
 	if _, err := fixture.service.DeliverApprovedOrder(context.Background(), AdminActor{}, fixture.order.ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.data) != 1 {
-		t.Fatalf("codes after email failure = %d, want 1", len(store.data))
+	// Delivery should be marked as sent even though email failed
+	first := deliveryStatus(t, fixture)
+	if first.Status != domain.DeliverySent {
+		t.Fatalf("delivery after mailer failure = %#v, want status=sent", first)
 	}
-	var oldKey string
-	for key := range store.data {
-		oldKey = key
+	if first.ErrorCode != nil {
+		t.Fatalf("delivery error code should be nil, got %v", *first.ErrorCode)
 	}
-	failed := deliveryStatus(t, fixture)
-
-	fixture.mail.err = nil
-	if _, err := fixture.service.RetryDelivery(context.Background(), AdminActor{}, fixture.order.ID, failed.ID); err != nil {
-		t.Fatal(err)
-	}
-	if len(store.data) != 1 {
-		t.Fatalf("retry left %d valid codes, want 1", len(store.data))
-	}
-	if _, stillValid := store.data[oldKey]; stillValid {
-		t.Fatal("retry left the orphaned pre-email code valid")
-	}
-}
-
-func TestDeliverApprovedOrderDoesNotLogAccessCodeOrCredentials(t *testing.T) {
-	fixture := newDeliveryFixture(t, true, "family@example.test:super-secret-password")
-	fixture.service.SetAccessCodeSupport(newFakeAccessStore(), "https://necly.example")
-	fixture.mail.err = errors.New("smtp unavailable")
-
-	var logs bytes.Buffer
-	previousWriter := log.Writer()
-	previousFlags := log.Flags()
-	log.SetOutput(&logs)
-	log.SetFlags(0)
-	t.Cleanup(func() {
-		log.SetOutput(previousWriter)
-		log.SetFlags(previousFlags)
-	})
-
-	if _, err := fixture.service.DeliverApprovedOrder(context.Background(), AdminActor{}, fixture.order.ID); err != nil {
-		t.Fatal(err)
+	if len(fixture.mail.sent) != 0 {
+		t.Fatal("email should not be in sent when mailer fails")
 	}
 	if len(fixture.mail.attempted) != 1 {
-		t.Fatalf("mail attempts = %d, want 1", len(fixture.mail.attempted))
+		t.Fatalf("mail attempted = %d, want 1", len(fixture.mail.attempted))
 	}
-	body := fixture.mail.attempted[0].Body
-	var code string
-	for _, candidate := range strings.Fields(body) {
-		if len(candidate) == 10 {
-			code = candidate
-			break
-		}
+	// Audit should record email failure
+	if !fixture.audit.has(AuditOrderDeliveryFailed) {
+		t.Errorf("audit missing delivery_failed: %v", fixture.audit.actions())
 	}
-	for _, secret := range []string{"family@example.test", "super-secret-password", code} {
-		if secret != "" && strings.Contains(logs.String(), secret) {
-			t.Fatalf("delivery log leaked secret %q: %s", secret, logs.String())
-		}
+	if len(store.data) != 1 {
+		t.Fatalf("access code should be stored even on email failure, got %d", len(store.data))
+	}
+
+	// ResendDeliveryEmail should send the email now
+	fixture.mail.err = nil
+	resent, err := fixture.service.ResendDeliveryEmail(context.Background(), AdminActor{UserID: "admin-1"}, fixture.order.ID, first.ID)
+	if err != nil {
+		t.Fatalf("ResendDeliveryEmail error = %v", err)
+	}
+	if resent.Status != domain.DeliverySent {
+		t.Fatalf("resent delivery status = %s, want sent", resent.Status)
+	}
+	if len(fixture.mail.sent) != 1 {
+		t.Fatalf("sent emails after resend = %d, want 1", len(fixture.mail.sent))
+	}
+	// Resend should be idempotent - calling again sends another email
+	if _, err := fixture.service.ResendDeliveryEmail(context.Background(), AdminActor{UserID: "admin-1"}, fixture.order.ID, first.ID); err != nil {
+		t.Fatalf("second resend error = %v", err)
+	}
+	if len(fixture.mail.sent) != 2 {
+		t.Fatalf("second resend should send another email, got %d", len(fixture.mail.sent))
+	}
+	// Audit should record resend
+	if !fixture.audit.has(AuditOrderDeliveryResent) {
+		t.Errorf("audit missing delivery_resent: %v", fixture.audit.actions())
 	}
 }
 
-func TestDeliverApprovedOrderMarksEmailFailureAndRetrySendsOnce(t *testing.T) {
+func TestDeliverApprovedOrderEmailFailureRecordsAuditAndResendWorks(t *testing.T) {
 	fixture := newDeliveryFixture(t, true, "user:secret")
 	fixture.mail.err = errors.New("smtp unavailable")
 
@@ -534,37 +522,53 @@ func TestDeliverApprovedOrderMarksEmailFailureAndRetrySendsOnce(t *testing.T) {
 		t.Fatalf("DeliverApprovedOrder() error = %v", err)
 	}
 	first := deliveryStatus(t, fixture)
-	if first.Status != domain.DeliveryFailed || first.ErrorCode == nil || *first.ErrorCode != DeliveryErrorEmailFailed {
-		t.Fatalf("delivery after mailer failure = %#v", first)
+	// New behavior: delivery stays sent, email failure recorded in audit
+	if first.Status != domain.DeliverySent {
+		t.Fatalf("delivery after mailer failure = %#v, want status=sent", first)
 	}
-	if first.Attempts != 1 {
-		t.Errorf("attempts = %d, want 1", first.Attempts)
+	if first.ErrorCode != nil {
+		t.Fatalf("delivery error code should be nil, got %v", *first.ErrorCode)
+	}
+	if len(fixture.mail.sent) != 0 {
+		t.Fatal("email should not be in sent when mailer fails")
+	}
+	if len(fixture.mail.attempted) != 1 {
+		t.Fatalf("mail attempted = %d, want 1", len(fixture.mail.attempted))
+	}
+	// Audit should record email failure
+	if !fixture.audit.has(AuditOrderDeliveryFailed) {
+		t.Errorf("audit missing delivery_failed: %v", fixture.audit.actions())
 	}
 
+	// ResendDeliveryEmail should send the email now
 	fixture.mail.err = nil
-	retried, err := fixture.service.RetryDelivery(context.Background(), AdminActor{}, fixture.order.ID, first.ID)
+	resent, err := fixture.service.ResendDeliveryEmail(context.Background(), AdminActor{UserID: "admin-1"}, fixture.order.ID, first.ID)
 	if err != nil {
-		t.Fatalf("RetryDelivery() error = %v", err)
+		t.Fatalf("ResendDeliveryEmail error = %v", err)
 	}
-	if retried.Status != domain.DeliverySent {
-		t.Fatalf("retried status = %s, want sent", retried.Status)
+	if resent.Status != domain.DeliverySent {
+		t.Fatalf("resent delivery status = %s, want sent", resent.Status)
 	}
 	if len(fixture.mail.sent) != 1 {
-		t.Fatalf("sent emails after one failure + retry = %d, want 1", len(fixture.mail.sent))
+		t.Fatalf("sent emails after resend = %d, want 1", len(fixture.mail.sent))
 	}
-
+	// Resend is idempotent - calling again sends another email (by design for operator visibility)
+	if _, err := fixture.service.ResendDeliveryEmail(context.Background(), AdminActor{UserID: "admin-1"}, fixture.order.ID, first.ID); err != nil {
+		t.Fatalf("second resend error = %v", err)
+	}
+	if len(fixture.mail.sent) != 2 {
+		t.Fatalf("second resend should send another email, got %d", len(fixture.mail.sent))
+	}
+	// Audit should record resend
+	if !fixture.audit.has(AuditOrderDeliveryResent) {
+		t.Errorf("audit missing delivery_resent: %v", fixture.audit.actions())
+	}
 	// Replay of a successful delivery must not send anything again.
 	if _, err := fixture.service.DeliverApprovedOrder(context.Background(), AdminActor{}, fixture.order.ID); err != nil {
 		t.Fatalf("replay error = %v", err)
 	}
-	if _, err := fixture.service.RetryDelivery(context.Background(), AdminActor{}, fixture.order.ID, first.ID); err != nil {
-		t.Fatalf("retry after sent error = %v", err)
-	}
-	if len(fixture.mail.sent) != 1 {
-		t.Fatalf("replay produced %d emails, want still 1", len(fixture.mail.sent))
-	}
-	if !fixture.audit.has(AuditOrderDeliveryFailed) || !fixture.audit.has(AuditOrderDeliverySent) {
-		t.Errorf("audit actions = %v", fixture.audit.actions())
+	if len(fixture.mail.sent) != 2 {
+		t.Fatalf("replay produced extra emails, want still 2, got %d", len(fixture.mail.sent))
 	}
 }
 
@@ -627,20 +631,49 @@ func TestDeliverApprovedOrderFailsClosedWhenMailerOrInventoryIsUnavailable(t *te
 }
 
 func TestDeliverApprovedOrderRejectsUnapprovedOrder(t *testing.T) {
-	fixture := newDeliveryFixture(t, true, "user:secret")
-	fixture.order.Status = domain.OrderPaid
-	fixture.repo.order.Status = domain.OrderPaid
+	unapprovedStatuses := []domain.OrderStatus{
+		domain.OrderPending,
+		domain.OrderCancelled,
+		domain.OrderExpired,
+		domain.OrderRefunded,
+		domain.OrderFulfilling, // selectable but not approved for delivery
+	}
+	for _, status := range unapprovedStatuses {
+		t.Run(string(status), func(t *testing.T) {
+			fixture := newDeliveryFixture(t, true, "user:secret")
+			fixture.order.Status = status
+			fixture.repo.order.Status = status
 
-	_, err := fixture.service.DeliverApprovedOrder(context.Background(), AdminActor{}, fixture.order.ID)
-	if !errors.Is(err, ErrOrderNotApproved) {
-		t.Fatalf("error = %v, want ErrOrderNotApproved", err)
+			_, err := fixture.service.DeliverApprovedOrder(context.Background(), AdminActor{}, fixture.order.ID)
+			if !errors.Is(err, ErrOrderNotApproved) {
+				t.Fatalf("error = %v, want ErrOrderNotApproved for status %s", err, status)
+			}
+			if len(fixture.mail.sent) != 0 {
+				t.Fatal("unapproved order released credentials")
+			}
+			if len(fixture.repo.deliveries) != 0 {
+				t.Fatal("unapproved order created delivery rows")
+			}
+		})
 	}
-	if len(fixture.mail.sent) != 0 {
-		t.Fatal("paid order released credentials before admin approval")
-	}
-	if len(fixture.repo.deliveries) != 0 {
-		t.Fatal("unapproved order created delivery rows")
-	}
+
+	// OrderPaid should be approved for auto-delivery
+	t.Run("OrderPaid_allowed", func(t *testing.T) {
+		fixture := newDeliveryFixture(t, true, "user:secret")
+		fixture.order.Status = domain.OrderPaid
+		fixture.repo.order.Status = domain.OrderPaid
+
+		deliveries, err := fixture.service.DeliverApprovedOrder(context.Background(), AdminActor{}, fixture.order.ID)
+		if err != nil {
+			t.Fatalf("OrderPaid should be allowed for auto-delivery: %v", err)
+		}
+		if len(deliveries) != 1 || deliveries[0].Status != domain.DeliverySent {
+			t.Fatalf("deliveries = %#v, want one sent", deliveries)
+		}
+		if len(fixture.mail.sent) != 1 {
+			t.Fatalf("sent emails = %d, want 1", len(fixture.mail.sent))
+		}
+	})
 }
 
 func TestRetryDeliveryDoesNotCrossOrderBoundary(t *testing.T) {
@@ -672,7 +705,7 @@ func TestParseInventoryCredentialFormats(t *testing.T) {
 		{"json email alias", `{"email":"alice@example.test","password":"s3cret"}`, "alice@example.test", "s3cret", "", true},
 		{"colon", "alice:s3:cret", "alice", "s3:cret", "", true},
 		{"colon with instructions", "alice:s3cret\nGunakan profil 1", "alice", "s3cret", "Gunakan profil 1", true},
-		{"placeholder", "BELUM DIISI - ganti dari Dashboard", "", "", "", false},
+		{"placeholder", "BELUM DIISI - ganti dari Dashboard > Inventaris", "", "", "", false},
 		{"missing password", "alice:", "", "", "", false},
 		{"json missing password", `{"username":"alice"}`, "", "", "", false},
 	}

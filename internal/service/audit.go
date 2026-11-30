@@ -50,6 +50,7 @@ const (
 	AuditOrderDeliveryRetried  = "admin.order.delivery_retried"
 	AuditOrderAccountAssigned  = "admin.order.delivery_account_assigned"
 	AuditOrderDeliveryReplaced = "admin.order.delivery_replaced"
+	AuditOrderDeliveryResent   = "order.delivery.resend"
 	// AuditOrderAccessRevoked records a subscription cancellation that removed
 	// the buyer's access and rotated the provider password. Credentials and
 	// passwords never appear in metadata.

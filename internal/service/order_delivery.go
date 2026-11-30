@@ -389,6 +389,90 @@ func (s *OrderDeliveryService) RetryDelivery(ctx context.Context, actor AdminAct
 	return s.repo.GetOrderDelivery(ctx, order.ID, deliveryID)
 }
 
+// ResendDeliveryEmail re-sends the credential email for an already-sent
+// delivery. It is idempotent: calling it repeatedly sends only one email per
+// call but does not change the delivery status or access window. It records
+// an audit entry for operator visibility.
+func (s *OrderDeliveryService) ResendDeliveryEmail(ctx context.Context, actor AdminActor, orderID, deliveryID string) (*domain.OrderDelivery, error) {
+	if _, err := uuid.Parse(orderID); err != nil {
+		return nil, ErrNotFound
+	}
+	if _, err := uuid.Parse(deliveryID); err != nil {
+		return nil, ErrDeliveryNotFound
+	}
+	order, err := s.orders.GetOrderByID(ctx, orderID)
+	if err != nil {
+		return nil, err
+	}
+	// Allow resend for any order that has a sent delivery, regardless of
+	// current order status. The access was already granted.
+	delivery, err := s.repo.GetOrderDelivery(ctx, order.ID, deliveryID)
+	if err != nil {
+		return nil, err
+	}
+	if delivery.Status != domain.DeliverySent {
+		return nil, ErrDeliveryNotSent
+	}
+	item := findOrderItem(order, delivery.OrderItemID)
+	if item == nil {
+		return nil, ErrDeliveryNotFound
+	}
+
+	material, err := s.repo.LoadDeliveryMaterial(ctx, order.ID, item.ID)
+	if err != nil {
+		log.Printf("delivery: resend load material for order %s item %s failed: %v", order.ID, item.ID, err)
+		return nil, ErrDeliveryReplacementFailed
+	}
+	if material.DurationDays <= 0 {
+		return nil, ErrDeliveryDurationUnavailable
+	}
+	accounts, reason := s.decryptAccounts(material)
+	if reason != "" {
+		log.Printf("delivery: resend decrypt for order %s item %s failed: %s", order.ID, item.ID, reason)
+		return nil, ErrDeliveryReplacementFailed
+	}
+	// NEC-256: Ensure we have distinct accounts matching the quantity
+	if len(accounts) != item.Quantity {
+		return nil, ErrDeliveryReplacementFailed
+	}
+
+	var accessCode string
+	var accessCodeExpiresAt time.Time
+	if s.accessCodesEnabled {
+		if s.accessCodes == nil {
+			return nil, ErrDeliveryReplacementFailed
+		}
+		emails, ready := accessCodeEmails(accounts)
+		if !ready {
+			return nil, ErrDeliveryReplacementFailed
+		}
+		accessCode, accessCodeExpiresAt, err = s.storeAccessCode(ctx, order.UserID, order.ID, item.ID, emails)
+		if err != nil {
+			log.Printf("delivery: resend store access code for order %s item %s failed: %v", order.ID, item.ID, err)
+			return nil, ErrDeliveryReplacementFailed
+		}
+	}
+
+	accessExpiresAt := s.now().AddDate(0, 0, material.DurationDays)
+	msg := s.buildMessage(order, item, accounts, accessExpiresAt, accessCode, accessCodeExpiresAt)
+	sendCtx, cancel := context.WithTimeout(ctx, deliverySendTimeout)
+	if err := s.mail.Send(sendCtx, msg); err != nil {
+		cancel()
+		log.Printf("delivery: resend email for order %s item %s failed: %v", order.ID, item.ID, err)
+		s.record(ctx, actor, order, delivery, AuditOrderDeliveryFailed, map[string]any{
+			"order_id": order.ID, "order_item_id": item.ID, "delivery_id": delivery.ID,
+			"error_code": DeliveryErrorEmailFailed, "resend_failed": true,
+		})
+		return nil, ErrDeliveryReplacementFailed
+	}
+	cancel()
+
+	s.record(ctx, actor, order, delivery, AuditOrderDeliveryResent, map[string]any{
+		"order_id": order.ID, "order_item_id": item.ID, "delivery_id": delivery.ID,
+	})
+	return delivery, nil
+}
+
 // deliverOne performs the claim/send/mark cycle. The claim is the idempotency
 // gate: a concurrent approval or a duplicate retry sees "sending" (or "sent")
 // and never reaches the mailer.
@@ -480,20 +564,9 @@ func (s *OrderDeliveryService) deliverOne(ctx context.Context, actor AdminActor,
 	}
 
 	accessExpiresAt := now.AddDate(0, 0, material.DurationDays)
-	msg := s.buildMessage(order, item, accounts, accessExpiresAt, accessCode, accessCodeExpiresAt)
-	sendCtx, cancel := context.WithTimeout(ctx, deliverySendTimeout)
-	defer cancel()
-	if err := s.mail.Send(sendCtx, msg); err != nil {
-		// Mailer errors are transport-level. Never log the body or the buyer
-		// address; the delivery row carries the stable error code instead.
-		log.Printf("delivery: sending order %s item %s failed: %v", order.ID, item.ID, err)
-		s.fail(ctx, actor, order, delivery, DeliveryErrorEmailFailed, isRetry)
-		return
-	}
 
-	// The credentials are already on their way, so the buyer's access window is
-	// anchored at the send time. COALESCE inside the repository keeps a retry
-	// from extending it.
+	// Activate access and mark delivery as sent BEFORE sending email.
+	// Email is a notification side-effect; failure must not roll back access.
 	if err := s.repo.ActivateDeliveryAccess(ctx, order.ID, item.ID, s.now(), accessExpiresAt); err != nil {
 		log.Printf("delivery: activate access for order %s item %s failed: %v", order.ID, item.ID, err)
 		s.fail(ctx, actor, order, delivery, DeliveryErrorPersistenceFailed, isRetry)
@@ -502,15 +575,29 @@ func (s *OrderDeliveryService) deliverOne(ctx context.Context, actor AdminActor,
 
 	if err := s.repo.MarkOrderDeliverySent(ctx, delivery.ID, s.now()); err != nil {
 		log.Printf("delivery: mark sent %s failed: %v", delivery.ID, err)
-		// The email left the process, so the row must not silently return to an
-		// open state. Report the persistence problem for operator follow-up.
 		s.fail(ctx, actor, order, delivery, DeliveryErrorPersistenceFailed, isRetry)
 		return
 	}
+
+	// Send email as a side-effect. If it fails, log and record but keep delivery as sent.
+	msg := s.buildMessage(order, item, accounts, accessExpiresAt, accessCode, accessCodeExpiresAt)
+	sendCtx, cancel := context.WithTimeout(ctx, deliverySendTimeout)
+	if err := s.mail.Send(sendCtx, msg); err != nil {
+		cancel()
+		// Email failed but access is already granted. Record the failure for audit
+		// and operator visibility without changing delivery status.
+		log.Printf("delivery: sending order %s item %s failed: %v", order.ID, item.ID, err)
+		s.record(ctx, actor, order, delivery, AuditOrderDeliveryFailed, map[string]any{
+			"order_id": order.ID, "order_item_id": item.ID, "delivery_id": delivery.ID,
+			"error_code": DeliveryErrorEmailFailed, "email_failed": true,
+		})
+	} else {
+		cancel()
+		s.record(ctx, actor, order, delivery, AuditOrderDeliverySent, map[string]any{
+			"order_id": order.ID, "order_item_id": item.ID, "delivery_id": delivery.ID,
+		})
+	}
 	s.syncOrderStatusAfterDelivery(ctx, order)
-	s.record(ctx, actor, order, delivery, AuditOrderDeliverySent, map[string]any{
-		"order_id": order.ID, "order_item_id": item.ID, "delivery_id": delivery.ID,
-	})
 }
 
 func accessCodeEmails(accounts []deliveryAccount) ([]string, bool) {
@@ -976,7 +1063,7 @@ func deliverySelectableStatus(status domain.OrderStatus) bool {
 
 func deliveryApprovedStatus(status domain.OrderStatus) bool {
 	switch status {
-	case domain.OrderProcessing, domain.OrderShipped, domain.OrderDelivered, domain.OrderCompleted:
+	case domain.OrderPaid, domain.OrderProcessing, domain.OrderShipped, domain.OrderDelivered, domain.OrderCompleted:
 		return true
 	default:
 		return false

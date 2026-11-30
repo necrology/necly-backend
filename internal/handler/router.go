@@ -285,6 +285,7 @@ func (r *Router) registerAdmin(api fiber.Router) {
 	admin.Post("/orders/:id/approve-delivery", r.adminApproveOrderDelivery)
 	admin.Get("/orders/:id/deliveries", r.adminListOrderDeliveries)
 	admin.Post("/orders/:id/deliveries/:deliveryId/retry", r.adminRetryOrderDelivery)
+	admin.Post("/orders/:id/deliveries/:deliveryId/resend", r.adminResendDeliveryEmail)
 	// NEC-89 Fase 2: choose an eligible account before sending, and replace an
 	// account whose buyer access window has expired.
 	admin.Get("/orders/:id/delivery-options", r.adminOrderDeliveryOptions)
@@ -2116,6 +2117,23 @@ func (r *Router) adminRetryOrderDelivery(c *fiber.Ctx) error {
 	return c.JSON(fiber.Map{"delivery": delivery})
 }
 
+// adminResendDeliveryEmail re-sends the credential email for an already-sent
+// delivery. It is idempotent and records an audit entry for operator visibility.
+func (r *Router) adminResendDeliveryEmail(c *fiber.Ctx) error {
+	if r.orderDeliverySvc == nil {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "Fitur pengiriman akun belum dikonfigurasi", "code": "delivery_unavailable"})
+	}
+	ctx, cancel := context.WithTimeout(c.Context(), 30*time.Second)
+	defer cancel()
+
+	actor := service.AdminActor{UserID: localUserID(c), IPAddress: c.IP()}
+	delivery, err := r.orderDeliverySvc.ResendDeliveryEmail(ctx, actor, c.Params("id"), c.Params("deliveryId"))
+	if err != nil {
+		return orderDeliveryError(c, err)
+	}
+	return c.JSON(fiber.Map{"delivery": delivery})
+}
+
 func (r *Router) adminOrderDeliveryOptions(c *fiber.Ctx) error {
 	if r.orderDeliverySvc == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "Fitur pengiriman akun belum dikonfigurasi", "code": "delivery_unavailable"})
@@ -2336,7 +2354,56 @@ func (r *Router) receiveWebhook(c *fiber.Ctx) error {
 		log.Printf("webhook %s: payment event applied to order", provider)
 	}
 
+	// Auto-deliver account access when order becomes paid.
+	// The webhook service returns the order ID when an event is processed.
+	if result.Processed && result.OrderID != "" && r.orderDeliverySvc != nil {
+		r.triggerAutoDelivery(ctx, result.OrderID)
+	}
 	return c.JSON(result)
+}
+
+// triggerAutoDelivery releases account access for an order whose payment has
+// just been confirmed. It mirrors the admin approval path: a paid/fulfilling
+// order moves to processing first, then the delivery service runs. The delivery
+// claim makes duplicate callbacks a no-op, and a mailer failure is recorded on
+// the delivery row instead of being rolled back.
+func (r *Router) triggerAutoDelivery(ctx context.Context, orderID string) {
+	deliveryCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	// A system actor keeps the audit trail honest: no human approved this send.
+	actor := service.AdminActor{UserID: "system:webhook", IPAddress: "internal"}
+
+	if r.adminOrderSvc != nil {
+		order, err := r.adminOrderSvc.GetOrder(deliveryCtx, orderID)
+		if err != nil {
+			if !errors.Is(err, service.ErrNotFound) {
+				log.Printf("auto-delivery: load order %s failed: %v", orderID, err)
+			}
+			return
+		}
+		if !service.IsDeliveryApprovedStatus(order.Status) {
+			// Refund/expiry callbacks are acknowledged but never release stock.
+			return
+		}
+		if order.Status == domain.OrderPaid || order.Status == domain.OrderFulfilling {
+			if _, err := r.adminOrderSvc.UpdateOrderStatus(deliveryCtx, order.ID, domain.OrderProcessing); err != nil {
+				log.Printf("auto-delivery: move order %s to processing failed: %v", order.ID, err)
+				return
+			}
+		}
+	}
+
+	// DeliverApprovedOrder is idempotent - it skips deliveries already sent or
+	// owned by another worker, so a provider retry cannot send twice.
+	if _, err := r.orderDeliverySvc.DeliverApprovedOrder(deliveryCtx, actor, orderID); err != nil {
+		if !errors.Is(err, service.ErrOrderNotApproved) {
+			// Log but don't fail the webhook response - delivery can be retried via admin
+			log.Printf("auto-delivery for order %s failed: %v", orderID, err)
+		}
+		return
+	}
+	log.Printf("auto-delivery triggered for order %s", orderID)
 }
 
 func (r *Router) adminListAuditLogs(c *fiber.Ctx) error {

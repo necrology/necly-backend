@@ -163,9 +163,29 @@ func TestListAccountAccessOnlyReturnsDeliveredOwnedOrders(t *testing.T) {
 		t.Fatalf("other owner error = %v, want ErrNotFound", err)
 	}
 
+	// Unapproved statuses should return ErrOrderNotApproved
+	unapprovedStatuses := []domain.OrderStatus{
+		domain.OrderPending,
+		domain.OrderCancelled,
+		domain.OrderExpired,
+		domain.OrderRefunded,
+		domain.OrderFulfilling,
+	}
+	for _, status := range unapprovedStatuses {
+		order.Status = status
+		if _, err := svc.ListAccountAccess(context.Background(), order.UserID, order.ID); !errors.Is(err, ErrOrderNotApproved) {
+			t.Fatalf("status %s error = %v, want ErrOrderNotApproved", status, err)
+		}
+	}
+
+	// OrderPaid is approved for auto-delivery - should return access items
 	order.Status = domain.OrderPaid
-	if _, err := svc.ListAccountAccess(context.Background(), order.UserID, order.ID); !errors.Is(err, ErrOrderNotApproved) {
-		t.Fatalf("paid order error = %v, want ErrOrderNotApproved", err)
+	items, err = svc.ListAccountAccess(context.Background(), order.UserID, order.ID)
+	if err != nil {
+		t.Fatalf("paid order error = %v, want success", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("paid order access items = %d, want 1", len(items))
 	}
 }
 

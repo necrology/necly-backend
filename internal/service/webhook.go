@@ -15,7 +15,8 @@ type WebhookRepository interface {
 }
 
 type WebhookResult struct {
-	Processed bool `json:"processed"`
+	Processed bool   `json:"processed"`
+	OrderID   string `json:"order_id,omitempty"`
 }
 
 type PaymentProviderRegistryInterface interface {
@@ -83,7 +84,7 @@ func (s *WebhookService) Process(ctx context.Context, headers map[string]string,
 	if err != nil {
 		return nil, err
 	}
-	return &WebhookResult{Processed: processed}, nil
+	return &WebhookResult{Processed: processed, OrderID: event.OrderID}, nil
 }
 
 func TransitionOrder(current domain.OrderStatus, paymentEvent string) (domain.OrderStatus, error) {
