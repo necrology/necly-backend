@@ -76,8 +76,21 @@ func (s *Store) CreateAuditLog(ctx context.Context, log *domain.AuditLog) error 
 func (s *Store) Record(ctx context.Context, entry service.AuditEntry) {
 	var actor *string
 	if entry.ActorUserID != "" {
-		id := entry.ActorUserID
-		actor = &id
+		// actor_user_id is a uuid column, so a non-user actor such as
+		// "system:webhook" cannot be stored there at all: the insert failed
+		// with 22P02 and the audit row was silently lost. Keep the identity in
+		// metadata instead of dropping the event.
+		if _, err := uuid.Parse(entry.ActorUserID); err == nil {
+			id := entry.ActorUserID
+			actor = &id
+		} else {
+			if entry.Metadata == nil {
+				entry.Metadata = make(map[string]any, 1)
+			}
+			if _, exists := entry.Metadata["actor_ref"]; !exists {
+				entry.Metadata["actor_ref"] = entry.ActorUserID
+			}
+		}
 	}
 	var resourceID *string
 	if entry.ResourceID != "" {
