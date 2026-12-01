@@ -420,3 +420,65 @@ func TestRenderReplacementEmail_Escaping(t *testing.T) {
 
 	checkForbidden(html, t)
 }
+
+func TestRenderDeliveryEmail_MultiAccountPerAccountOTPLinks(t *testing.T) {
+	input := DeliveryEmailInput{
+		CustomerName:    "Budi",
+		OrderNumber:     "ORD-MULTI-001",
+		ProductName:     "ChatGPT Plus",
+		DurationName:    "1 Bulan",
+		Quantity:        2,
+		AccessExpiresAt: time.Now().AddDate(0, 0, 30),
+		Accounts: []DeliveryAccountView{
+			{Label: "Akun 1", Username: "akun1@example.com", Password: "pw1"},
+			{Label: "Akun 2", Username: "akun2@example.com", Password: "pw2"},
+		},
+		FrontendURL:         "https://necly.example",
+		CompanyName:         "NECLY Services",
+		AccessCode:          "XK7M9PQ2R4",
+		AccessCodeExpiresAt: time.Now().Add(5 * time.Minute),
+	}
+
+	html, err := RenderDeliveryEmail(input)
+	if err != nil {
+		t.Fatalf("RenderDeliveryEmail returned error: %v", err)
+	}
+	want1 := "https://necly.example/otp?code=XK7M9PQ2R4&amp;email=akun1%40example.com"
+	want2 := "https://necly.example/otp?code=XK7M9PQ2R4&amp;email=akun2%40example.com"
+	if !strings.Contains(html, want1) {
+		t.Errorf("expected per-account OTP link for akun1 (%s)", want1)
+	}
+	if !strings.Contains(html, want2) {
+		t.Errorf("expected per-account OTP link for akun2 (%s)", want2)
+	}
+	if strings.Count(html, "Ambil OTP untuk akun ini") != 2 {
+		t.Errorf("expected 2 per-account OTP buttons, got %d", strings.Count(html, "Ambil OTP untuk akun ini"))
+	}
+}
+
+func TestRenderAccessCodeEmail_MultiAccountPerAccountOTPLinks(t *testing.T) {
+	input := AccessCodeEmailInput{
+		CustomerName:  "Budi",
+		OrderNumber:   "ORD-MULTI-002",
+		ProductName:   "ChatGPT Plus",
+		DurationName:  "1 Bulan",
+		AccountEmails: []string{"akun1@example.com", "akun2@example.com"},
+		AccessCode:    "XK7M9PQ2R4",
+		ExpiresAt:     time.Now().Add(5 * time.Minute),
+		FrontendURL:   "https://necly.example",
+		CompanyName:   "NECLY Services",
+	}
+
+	html, err := RenderAccessCodeEmail(input)
+	if err != nil {
+		t.Fatalf("RenderAccessCodeEmail returned error: %v", err)
+	}
+	want1 := "https://necly.example/otp?code=XK7M9PQ2R4&amp;email=akun1%40example.com"
+	want2 := "https://necly.example/otp?code=XK7M9PQ2R4&amp;email=akun2%40example.com"
+	if !strings.Contains(html, want1) {
+		t.Errorf("expected per-account OTP link for akun1 (%s)", want1)
+	}
+	if !strings.Contains(html, want2) {
+		t.Errorf("expected per-account OTP link for akun2 (%s)", want2)
+	}
+}
