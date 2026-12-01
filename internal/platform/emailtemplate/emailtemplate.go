@@ -2,9 +2,25 @@ package emailtemplate
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 )
+
+func otpLookupURL(supportURL, email, accessCode string) string {
+	base := strings.TrimRight(supportURL, "/") + "/otp"
+	q := url.Values{}
+	if cleanEmail := strings.TrimSpace(email); cleanEmail != "" {
+		q.Set("email", cleanEmail)
+	}
+	if cleanCode := strings.TrimSpace(accessCode); cleanCode != "" {
+		q.Set("code", cleanCode)
+	}
+	if len(q) == 0 {
+		return base
+	}
+	return base + "?" + q.Encode()
+}
 
 // AccessCodeEmailInput holds data required to render the "Kode akses OTP" email.
 type AccessCodeEmailInput struct {
@@ -84,6 +100,26 @@ func RenderAccessCodeEmail(input AccessCodeEmailInput) (string, error) {
 	}
 
 	otpURL := supportURL + "/otp"
+	if len(input.AccountEmails) == 1 {
+		otpURL = otpLookupURL(supportURL, input.AccountEmails[0], input.AccessCode)
+	} else if input.AccessCode != "" {
+		otpURL = otpLookupURL(supportURL, "", input.AccessCode)
+	}
+	var accessCredentialCards []CredentialCardData
+	if len(input.AccountEmails) > 1 {
+		for idx, email := range input.AccountEmails {
+			cleanEmail := strings.TrimSpace(email)
+			if cleanEmail == "" {
+				continue
+			}
+			accessCredentialCards = append(accessCredentialCards, CredentialCardData{
+				Title:       fmt.Sprintf("AKUN %d", idx+1),
+				Rows:        []CredentialRow{{Label: "Email akun", Value: cleanEmail, Monospace: true}},
+				ActionLabel: "Ambil OTP untuk akun ini",
+				ActionURL:   otpLookupURL(supportURL, cleanEmail, input.AccessCode),
+			})
+		}
+	}
 	laporanURL := supportURL + "/laporan-kendala"
 
 	steps := []Step{
@@ -135,7 +171,8 @@ func RenderAccessCodeEmail(input AccessCodeEmailInput) (string, error) {
 			ExpiresAt:    input.ExpiresAt,
 			ExpiresLabel: "Masa berlaku",
 		},
-		SummaryTable: &SummaryTableData{Rows: summaryRows},
+		SummaryTable:    &SummaryTableData{Rows: summaryRows},
+		CredentialCards: accessCredentialCards,
 		StepsTable: &StepsTableData{
 			Title: "Cara mengambil OTP langkah demi langkah",
 			Steps: steps,
@@ -200,7 +237,18 @@ func RenderDeliveryEmail(input DeliveryEmailInput) (string, error) {
 		if acc.Instructions != "" {
 			card.Note += " Catatan: " + acc.Instructions
 		}
+		if input.AccessCode != "" && strings.TrimSpace(acc.Username) != "" {
+			card.ActionLabel = "Ambil OTP untuk akun ini"
+			card.ActionURL = otpLookupURL(supportURL, acc.Username, input.AccessCode)
+		}
 		credentialCards = append(credentialCards, card)
+	}
+
+	stepOTPURL := supportURL + "/otp"
+	if len(input.Accounts) == 1 {
+		stepOTPURL = otpLookupURL(supportURL, input.Accounts[0].Username, input.AccessCode)
+	} else if input.AccessCode != "" {
+		stepOTPURL = otpLookupURL(supportURL, "", input.AccessCode)
 	}
 
 	laporanURL := supportURL + "/laporan-kendala"
@@ -232,9 +280,9 @@ func RenderDeliveryEmail(input DeliveryEmailInput) (string, error) {
 			Title:         "Buka halaman Ambil OTP Necly dan masukkan email akun + kode akses",
 			Description:   "Baru setelah form OTP muncul, buka halaman Ambil OTP Necly. Masukkan email akun dan kode akses Necly 10 karakter dari kartu biru di atas. Kode akses Necly BUKAN kode OTP 6 digit.",
 			ButtonLabel:   "Buka Halaman Ambil OTP",
-			ButtonURL:     supportURL + "/otp",
-			TextLinkLabel: supportURL + "/otp",
-			TextLinkURL:   supportURL + "/otp",
+			ButtonURL:     stepOTPURL,
+			TextLinkLabel: stepOTPURL,
+			TextLinkURL:   stepOTPURL,
 		},
 		{
 			Number:      4,

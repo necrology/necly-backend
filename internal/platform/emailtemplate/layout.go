@@ -93,10 +93,12 @@ type CredentialRow struct {
 
 // CredentialCardData holds one account's login credentials.
 type CredentialCardData struct {
-	Title    string
-	Subtitle string
-	Rows     []CredentialRow
-	Note     string
+	Title       string
+	Subtitle    string
+	Rows        []CredentialRow
+	Note        string
+	ActionLabel string
+	ActionURL   string
 }
 
 // StepsTableData holds the numbered steps for the "Cara mengambil OTP" section.
@@ -348,6 +350,12 @@ func renderCredentialCard(card *CredentialCardData) string {
 	// Note
 	if card.Note != "" {
 		b.WriteString(fmt.Sprintf(`<p style="margin:16px 0 0 0;color:#047857;font-size:13px;line-height:1.6;">%s</p>`, html.EscapeString(card.Note)))
+	}
+	if card.ActionLabel != "" && card.ActionURL != "" {
+		b.WriteString(`<p style="margin:14px 0 0 0;">`)
+		b.WriteString(fmt.Sprintf(`<a href="%s" style="display:inline-block;padding:8px 14px;background-color:#059669;color:#ffffff;text-decoration:none;border-radius:6px;font-size:13px;font-weight:600;">%s</a>`,
+			html.EscapeString(card.ActionURL), html.EscapeString(card.ActionLabel)))
+		b.WriteString(`</p>`)
 	}
 	b.WriteString("</td></tr></table>")
 	return b.String()
